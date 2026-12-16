@@ -17,4 +17,4 @@ quote.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
-walkdir = "2"
+walkdir = "3"
