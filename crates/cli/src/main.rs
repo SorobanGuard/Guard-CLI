@@ -55,6 +55,10 @@ enum Commands {
         /// Print additional scan statistics such as skipped generated files
         #[arg(long)]
         verbose: bool,
+        /// Also scan `tests/`, `benches/`, `examples/` and a root-level `build.rs`
+        /// (skipped by default because they are not part of the contract WASM)
+        #[arg(long)]
+        include_tests: bool,
         /// Only scan files matching this glob pattern (e.g. `src/token*.rs`); may be repeated
         #[arg(long, value_name = "PATTERN")]
         include: Vec<String>,
@@ -118,6 +122,7 @@ struct ScanOptions {
     fail_threshold: Severity,
     exclude: Vec<String>,
     includes: Vec<String>,
+    include_tests: bool,
     max_findings: usize,
 }
 
@@ -135,7 +140,13 @@ fn run_scan(
     opts: &ScanOptions,
     active_checks: &[Box<dyn soroban_guard_checks::Check + Send + Sync>],
 ) -> i32 {
-    match scan_directory_with_checks(&opts.path, &opts.exclude, &opts.includes, active_checks) {
+    match scan_directory_with_checks(
+        &opts.path,
+        &opts.exclude,
+        &opts.includes,
+        opts.include_tests,
+        active_checks,
+    ) {
         Ok((results, files_scanned, files_skipped, _check_panics)) => {
             let findings: Vec<Finding> = results.into_iter().flat_map(|r| r.findings).collect();
             let should_fail = findings.iter().any(|f| f.severity <= opts.fail_threshold);
@@ -194,7 +205,10 @@ fn run_scan(
             if opts.verbose {
                 eprintln!("Scanned {} file(s).", files_scanned);
                 if files_skipped > 0 {
-                    eprintln!("Skipped {} generated file(s) from analysis.", files_skipped);
+                    eprintln!(
+                        "Skipped {} file(s) from analysis (files_skipped).",
+                        files_skipped
+                    );
                 }
             }
 
@@ -306,6 +320,7 @@ fn main() {
             quiet,
             no_color,
             verbose,
+            include_tests,
             include,
             exclude,
             fail_on,
@@ -424,6 +439,7 @@ fn main() {
                 fail_threshold,
                 exclude: exclude.clone(),
                 includes: include.clone(),
+                include_tests,
                 max_findings,
             };
 

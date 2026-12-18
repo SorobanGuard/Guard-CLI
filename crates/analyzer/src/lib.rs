@@ -438,8 +438,29 @@ enum PathVerdict {
     Scan,
     /// A `.rs` file omitted because it carries a generated-file header.
     GeneratedSkip,
+    /// A `.rs` file omitted because it lives in a non-contract location
+    /// (`tests/`, `benches/`, `examples/` or a root-level `build.rs`).
+    NonContractSkip,
     /// Not a `.rs` file, or excluded by an exclude/include glob.
     Reject,
+}
+
+/// Whether `label` (a path relative to the crate root) is a non-contract source
+/// that is skipped by default: anything under a top-level `tests/`, `benches/` or
+/// `examples/` directory, or a root-level `build.rs`. Only the path relative to the
+/// crate root is considered, so a parent directory named `tests` above the root
+/// does not cause the crate's own sources to be skipped.
+fn is_non_contract_path(label: &Path) -> bool {
+    let mut components = label.components();
+    let Some(first) = components.next() else {
+        return false;
+    };
+    let first = first.as_os_str().to_string_lossy();
+    match first.as_ref() {
+        "tests" | "benches" | "examples" => components.next().is_some(),
+        "build.rs" => components.next().is_none(),
+        _ => false,
+    }
 }
 
 fn glob_hit(patterns: &[glob::Pattern], label: &Path, path: &Path) -> bool {
@@ -456,6 +477,7 @@ fn classify_rust_path(
     label: &Path,
     exclude_patterns: &[glob::Pattern],
     include_patterns: &[glob::Pattern],
+    include_tests: bool,
 ) -> Result<PathVerdict, ScanError> {
     if path.extension().and_then(|e| e.to_str()) != Some("rs") {
         return Ok(PathVerdict::Reject);
@@ -466,6 +488,9 @@ fn classify_rust_path(
     if !include_patterns.is_empty() && !glob_hit(include_patterns, label, path) {
         return Ok(PathVerdict::Reject);
     }
+    if !include_tests && is_non_contract_path(label) {
+        return Ok(PathVerdict::NonContractSkip);
+    }
     if has_generated_file_header(path)? {
         return Ok(PathVerdict::GeneratedSkip);
     }
@@ -474,11 +499,14 @@ fn classify_rust_path(
 
 /// Collect `.rs` paths under `root`, applying exclude/include glob filters and skipping
 /// files that carry a generated-file header. Returns `(paths, files_skipped)` where
-/// `files_skipped` is the count of files omitted due to the generated-file header.
+/// `files_skipped` is the count of files omitted due to the generated-file header or
+/// because they live in a non-contract location (`tests/`, `benches/`, `examples/`,
+/// root-level `build.rs`) when `include_tests` is false.
 fn collect_rust_paths(
     root: &Path,
     excludes: &[String],
     includes: &[String],
+    include_tests: bool,
 ) -> Result<(Vec<PathBuf>, usize), ScanError> {
     let exclude_patterns = compile_globs(excludes)?;
     let include_patterns = compile_globs(includes)?;
@@ -521,9 +549,15 @@ fn collect_rust_paths(
             continue;
         }
         let label = path.strip_prefix(root).unwrap_or(path);
-        match classify_rust_path(path, label, &exclude_patterns, &include_patterns) {
+        match classify_rust_path(
+            path,
+            label,
+            &exclude_patterns,
+            &include_patterns,
+            include_tests,
+        ) {
             Ok(PathVerdict::Scan) => paths.push(path.to_path_buf()),
-            Ok(PathVerdict::GeneratedSkip) => files_skipped += 1,
+            Ok(PathVerdict::GeneratedSkip) | Ok(PathVerdict::NonContractSkip) => files_skipped += 1,
             Ok(PathVerdict::Reject) => {}
             // An unreadable file must not abort the whole scan (a `0600` file in a shared
             // checkout, a broken symlink, a race with WalkDir's listing). Warn naming the
@@ -627,16 +661,23 @@ pub struct FileScanResult {
 /// headers) are scanned.
 ///
 /// Returns `(findings, files_scanned, files_skipped, check_panics)` where `files_skipped`
-/// counts files omitted because they carry a generated-file header, and `check_panics`
-/// lists every check that panicked during the scan (see [`CheckPanicReport`]).
+/// counts files omitted because they carry a generated-file header or live in a
+/// non-contract location (`tests/`, `benches/`, `examples/`, root-level `build.rs`),
+/// and `check_panics` lists every check that panicked during the scan (see
+/// [`CheckPanicReport`]).
+///
+/// `include_tests` opts in to scanning `tests/`, `benches/`, `examples/` and a
+/// root-level `build.rs`, which are skipped by default because they are not part of
+/// the contract's WASM.
 pub fn scan_directory(
     root: &Path,
     excludes: &[String],
     includes: &[String],
+    include_tests: bool,
 ) -> Result<(Vec<Finding>, usize, usize, Vec<ScanError>), ScanError> {
     let root = canonicalize_root(root)?;
     let checks = default_checks();
-    let (paths, files_skipped) = collect_rust_paths(&root, excludes, includes)?;
+    let (paths, files_skipped) = collect_rust_paths(&root, excludes, includes, include_tests)?;
     let files_scanned = paths.len();
 
     let (collected, panics): (Vec<Vec<Finding>>, Vec<Vec<ScanError>>) = collect_scan_results(
@@ -664,16 +705,21 @@ pub fn scan_directory(
 ///
 /// Returns `(results, files_scanned, files_skipped, check_panics)` where each element of
 /// `results` groups findings by source file, `files_skipped` counts files omitted due to
-/// generated-file headers, and `check_panics` lists every check that panicked during the
+/// generated-file headers or non-contract locations (`tests/`, `benches/`, `examples/`,
+/// root-level `build.rs`), and `check_panics` lists every check that panicked during the
 /// scan (see [`CheckPanicReport`]).
+///
+/// `include_tests` opts in to scanning `tests/`, `benches/`, `examples/` and a
+/// root-level `build.rs`, which are skipped by default.
 pub fn scan_directory_with_checks(
     root: &Path,
     excludes: &[String],
     includes: &[String],
+    include_tests: bool,
     checks: &[Box<dyn Check + Send + Sync>],
 ) -> Result<(Vec<FileScanResult>, usize, usize, Vec<ScanError>), ScanError> {
     let root = canonicalize_root(root)?;
-    let (paths, files_skipped) = collect_rust_paths(&root, excludes, includes)?;
+    let (paths, files_skipped) = collect_rust_paths(&root, excludes, includes, include_tests)?;
     let files_scanned = paths.len();
 
     let per_file = paths
@@ -700,44 +746,6 @@ pub fn scan_directory_with_checks(
         .collect();
 
     Ok((results, files_scanned, files_skipped, check_panics))
-}
-
-/// Report-friendly path: lossy UTF-8 with `/` separators on every platform.
-fn path_to_report_string(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace(std::path::MAIN_SEPARATOR, "/")
-}
-
-/// Label a finding's file relative to the scan root (or by file name when the
-/// root is itself a file).
-fn file_label(path: &Path, root: &Path) -> String {
-    if root.is_file() {
-        path.file_name()
-            .map(Path::new)
-            .map(path_to_report_string)
-            .unwrap_or_default()
-    } else {
-        path_to_report_string(path.strip_prefix(root).unwrap_or(path))
-    }
-}
-
-/// Report-friendly path: lossy UTF-8 with `/` separators on every platform.
-fn path_to_report_string(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace(std::path::MAIN_SEPARATOR, "/")
-}
-
-/// Label a finding's file relative to the scan root (or by file name when the
-/// root is itself a file).
-fn file_label(path: &Path, root: &Path) -> String {
-    if root.is_file() {
-        path.file_name()
-            .map(Path::new)
-            .map(path_to_report_string)
-            .unwrap_or_default()
-    } else {
-        path_to_report_string(path.strip_prefix(root).unwrap_or(path))
-    }
 }
 
 /// Scan an explicit list of `.rs` file paths and aggregate findings from every default check.
@@ -781,9 +789,15 @@ pub fn scan_files(
         }
         let path_canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let label = path_canon.strip_prefix(&root).unwrap_or(&path_canon);
-        match classify_rust_path(&path_canon, label, &exclude_patterns, &include_patterns) {
+        match classify_rust_path(
+            &path_canon,
+            label,
+            &exclude_patterns,
+            &include_patterns,
+            true,
+        ) {
             Ok(PathVerdict::Scan) => selected.push(path_canon),
-            Ok(PathVerdict::GeneratedSkip) => files_skipped += 1,
+            Ok(PathVerdict::GeneratedSkip) | Ok(PathVerdict::NonContractSkip) => files_skipped += 1,
             Ok(PathVerdict::Reject) => {}
             // Same as `scan_directory`: one unreadable path in the list is
             // skipped with a warning instead of failing the whole batch.
@@ -838,7 +852,7 @@ mod tests {
         fs::write(&file_path, "pub fn f() {}").unwrap();
 
         let (_, files_scanned, files_skipped, check_panics) =
-            scan_directory(&file_path, &[], &[]).unwrap();
+            scan_directory(&file_path, &[], &[], false).unwrap();
         assert_eq!(files_scanned, 1);
         assert_eq!(files_skipped, 0);
         assert!(check_panics.is_empty());
@@ -875,7 +889,7 @@ mod tests {
         .unwrap();
 
         let (_, files_scanned, files_skipped, check_panics) =
-            scan_directory(&root.join("contract"), &[], &[]).unwrap();
+            scan_directory(&root.join("contract"), &[], &[], false).unwrap();
         assert_eq!(files_scanned, 1);
         assert_eq!(files_skipped, 0);
         assert!(check_panics.is_empty());
@@ -892,7 +906,7 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let err = scan_directory(&missing, &[], &[]).unwrap_err();
+        let err = scan_directory(&missing, &[], &[], false).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains(&missing.display().to_string()),
@@ -936,7 +950,7 @@ mod tests {
         fs::write(root.join("README.md"), "not Rust").unwrap();
 
         let (_, files_scanned, files_skipped, _) =
-            scan_directory(&root, &["src/excluded.rs".to_string()], &[]).unwrap();
+            scan_directory(&root, &["src/excluded.rs".to_string()], &[], false).unwrap();
 
         assert_eq!(files_scanned, 1);
         assert_eq!(files_skipped, 0);
@@ -958,7 +972,7 @@ mod tests {
         fs::write(root.join("src/other.rs"), "pub fn b() {}").unwrap();
 
         let (_, files_scanned, files_skipped, _) =
-            scan_directory(&root, &[], &["src/lib.rs".to_string()]).unwrap();
+            scan_directory(&root, &[], &["src/lib.rs".to_string()], false).unwrap();
 
         assert_eq!(files_scanned, 1);
         assert_eq!(files_skipped, 0);
@@ -982,7 +996,7 @@ mod tests {
         )
         .unwrap();
 
-        let (_, files_scanned, files_skipped, _) = scan_directory(&root, &[], &[]).unwrap();
+        let (_, files_scanned, files_skipped, _) = scan_directory(&root, &[], &[], false).unwrap();
 
         assert_eq!(files_scanned, 0);
         assert_eq!(files_skipped, 1);
@@ -1010,7 +1024,7 @@ mod tests {
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join("src/lib.rs"), "pub fn f() {}").unwrap();
 
-        let (paths, files_skipped) = collect_rust_paths(&root, &[], &[]).unwrap();
+        let (paths, files_skipped) = collect_rust_paths(&root, &[], &[], false).unwrap();
 
         assert_eq!(
             paths.len(),
@@ -1035,7 +1049,8 @@ mod tests {
         fs::write(root.join("src/keep.rs"), "pub fn keep() {}").unwrap();
         fs::write(root.join("src/drop.rs"), "pub fn drop_me() {}").unwrap();
 
-        let (paths, _) = collect_rust_paths(&root, &["src/drop.rs".to_string()], &[]).unwrap();
+        let (paths, _) =
+            collect_rust_paths(&root, &["src/drop.rs".to_string()], &[], false).unwrap();
 
         assert_eq!(paths, vec![root.join("src/keep.rs")]);
         fs::remove_dir_all(root).unwrap();
@@ -1055,7 +1070,7 @@ mod tests {
         fs::write(root.join("src/a.rs"), "pub fn a() {}").unwrap();
         fs::write(root.join("src/b.rs"), "pub fn b() {}").unwrap();
 
-        let (paths, _) = collect_rust_paths(&root, &[], &["src/a.rs".to_string()]).unwrap();
+        let (paths, _) = collect_rust_paths(&root, &[], &["src/a.rs".to_string()], false).unwrap();
 
         assert_eq!(paths, vec![root.join("src/a.rs")]);
         fs::remove_dir_all(root).unwrap();
@@ -1078,7 +1093,7 @@ mod tests {
         )
         .unwrap();
 
-        let (paths, files_skipped) = collect_rust_paths(&root, &[], &[]).unwrap();
+        let (paths, files_skipped) = collect_rust_paths(&root, &[], &[], false).unwrap();
 
         assert!(
             paths.is_empty(),
@@ -1213,7 +1228,8 @@ mod tests {
             return;
         }
 
-        let (findings, files_scanned, _, check_panics) = scan_directory(&root, &[], &[]).unwrap();
+        let (findings, files_scanned, _, check_panics) =
+            scan_directory(&root, &[], &[], false).unwrap();
         assert_eq!(
             files_scanned, 1,
             "the readable file should still be scanned"
@@ -1253,7 +1269,7 @@ mod tests {
         )
         .unwrap();
 
-        let (dir_findings, _, dir_skipped, _) = scan_directory(&root, &[], &[]).unwrap();
+        let (dir_findings, _, dir_skipped, _) = scan_directory(&root, &[], &[], false).unwrap();
         let (file_findings, files_scanned, file_skipped, _) =
             scan_files(&[vulnerable, generated], &root, &[], &[]).unwrap();
 
@@ -1316,7 +1332,7 @@ mod tests {
             return;
         }
 
-        let result = scan_directory(&root, &[], &[]);
+        let result = scan_directory(&root, &[], &[], false);
 
         // Restore permissions before any assertion so the temp dir can be cleaned up.
         let _ = fs::set_permissions(root.join("src/private"), fs::Permissions::from_mode(0o755));
@@ -1357,7 +1373,7 @@ mod tests {
         fs::write(root.join("src/ok.rs"), "pub fn f() {}").unwrap();
 
         for _ in 0..3 {
-            let err = scan_directory(&root, &[], &[]).unwrap_err();
+            let err = scan_directory(&root, &[], &[], false).unwrap_err();
             match err {
                 ScanError::Multiple(errs) => {
                     assert_eq!(errs.len(), 2, "expected both broken files reported");
@@ -1393,7 +1409,7 @@ mod tests {
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join("src/lib.rs"), "pub fn f() {}").unwrap();
 
-        let result = scan_directory(&root, &["src/[foo.rs".to_string()], &[]);
+        let result = scan_directory(&root, &["src/[foo.rs".to_string()], &[], false);
         assert!(result.is_err());
         let err_msg = result.unwrap_err().to_string();
         assert!(err_msg.contains("Invalid glob pattern") || err_msg.contains("src/[foo.rs"));
@@ -1414,7 +1430,7 @@ mod tests {
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join("src/lib.rs"), "pub fn f() {}").unwrap();
 
-        let result = scan_directory(&root, &[], &["src/[invalid.rs".to_string()]);
+        let result = scan_directory(&root, &[], &["src/[invalid.rs".to_string()], false);
         assert!(result.is_err());
         let err_msg = result.unwrap_err().to_string();
         assert!(err_msg.contains("Invalid glob pattern") || err_msg.contains("src/[invalid.rs"));
@@ -1471,7 +1487,7 @@ mod tests {
         let checks: Vec<Box<dyn soroban_guard_checks::Check + Send + Sync>> =
             vec![Box::new(PanickingCheck), Box::new(OkCheck)];
         let (results, _, _, check_panics) =
-            scan_directory_with_checks(&root, &[], &[], &checks).unwrap();
+            scan_directory_with_checks(&root, &[], &[], false, &checks).unwrap();
 
         let total: usize = results.iter().map(|r| r.findings.len()).sum();
         assert_eq!(total, 1, "the non-panicking check's finding must survive");
@@ -1795,7 +1811,8 @@ impl C {
 
         let checks: Vec<Box<dyn soroban_guard_checks::Check + Send + Sync>> =
             vec![Box::new(soroban_guard_checks::UncheckedDivisorCheck)];
-        let (results, _, _, _) = scan_directory_with_checks(&root, &[], &[], &checks).unwrap();
+        let (results, _, _, _) =
+            scan_directory_with_checks(&root, &[], &[], false, &checks).unwrap();
 
         let divisor_findings: usize = results
             .iter()
@@ -1854,7 +1871,8 @@ mod dedup_tests {
 
         let checks: Vec<Box<dyn soroban_guard_checks::Check + Send + Sync>> =
             vec![Box::new(DuplicatingCheck)];
-        let (results, _, _, _) = scan_directory_with_checks(&root, &[], &[], &checks).unwrap();
+        let (results, _, _, _) =
+            scan_directory_with_checks(&root, &[], &[], false, &checks).unwrap();
 
         let total: usize = results.iter().map(|r| r.findings.len()).sum();
         assert_eq!(total, 1, "expected 1 finding after dedup, got {}", total);
@@ -1911,7 +1929,8 @@ mod dedup_tests {
 
         let checks: Vec<Box<dyn soroban_guard_checks::Check + Send + Sync>> =
             vec![Box::new(ReversedCheck)];
-        let (results, _, _, _) = scan_directory_with_checks(&root, &[], &[], &checks).unwrap();
+        let (results, _, _, _) =
+            scan_directory_with_checks(&root, &[], &[], false, &checks).unwrap();
 
         // Files must be in lexicographic order.
         let file_paths: Vec<&str> = results.iter().map(|r| r.file_path.as_str()).collect();
@@ -1982,7 +2001,8 @@ mod dedup_tests {
 
         let checks: Vec<Box<dyn soroban_guard_checks::Check + Send + Sync>> =
             vec![Box::new(DistinctSameLineCheck)];
-        let (results, _, _, _) = scan_directory_with_checks(&root, &[], &[], &checks).unwrap();
+        let (results, _, _, _) =
+            scan_directory_with_checks(&root, &[], &[], false, &checks).unwrap();
 
         let total: usize = results.iter().map(|r| r.findings.len()).sum();
         assert_eq!(
@@ -2028,7 +2048,8 @@ mod dedup_tests {
         .unwrap();
 
         let checks = soroban_guard_checks::default_checks_with_config(&[], &[]);
-        let (results, _, _, _) = scan_directory_with_checks(&root, &[], &[], &checks).unwrap();
+        let (results, _, _, _) =
+            scan_directory_with_checks(&root, &[], &[], false, &checks).unwrap();
 
         let auth_after_write_count: usize = results
             .iter()
@@ -2084,7 +2105,8 @@ mod dedup_tests {
             Box::new(soroban_guard_checks::UncheckedDivisorCheck),
             Box::new(soroban_guard_checks::IntegerDivisionTruncationCheck),
         ];
-        let (results, _, _, _) = scan_directory_with_checks(&root, &[], &[], &checks).unwrap();
+        let (results, _, _, _) =
+            scan_directory_with_checks(&root, &[], &[], false, &checks).unwrap();
         let findings: Vec<_> = results.iter().flat_map(|r| r.findings.iter()).collect();
 
         assert!(

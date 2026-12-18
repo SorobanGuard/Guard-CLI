@@ -82,6 +82,22 @@ Inside `#[contractimpl]` methods:
 
 - Binary `+`, `-`, `*` where **both** sides are not integer/string literals (so `1 + 2` is ignored, `a + b` is flagged).
 - Compound `+=`, `-=`, `*=` (syn 2 represents these as `ExprBinary` with `AddAssign` / `SubAssign` / `MulAssign`).
+- Shifts `<<`, `>>` and compound shifts `<<=`, `>>=` whose right-hand side is not a literal (a shift amount at or above the bit width panics).
+- Method calls to `pow` (unless the receiver is `checked_pow` / `saturating_pow`).
+
+**Constant expressions**
+
+A binary expression whose operands are only literals or named `const` / `static` items (including associated constants such as `Self::LIMIT`) is treated as compile-time evaluated and ignored — e.g. `DAY * 30` is not flagged. Overflow of such constant expressions is rejected by rustc's `arithmetic_overflow` lint. A single `+` on a `const` and a *runtime* value is still flagged.
+
+**Guarded subtraction**
+
+A subtraction `a - b` is not flagged when a dominating guard over the *same* operands proves it safe, for example:
+
+- an earlier `if a < b { <diverges> }` (e.g. `panic!`, `panic_with_error!`, `return`, `unreachable!`),
+- `assert!(a >= b)` or `require!(a >= b, …)`,
+- `if a >= b { … a - b … }`.
+
+Swapped operands (`b - a` after an `a < b` guard) are still flagged. Addition and multiplication guards are not recognized.
 
 **Severity heuristic (name-based)**
 
@@ -99,6 +115,9 @@ Wrapping arithmetic on `i128` / `u128` amounts can silently overflow. Prefer `ch
 
 - Heuristic is purely name-based; review context before acting on Low findings.
 - Does not analyze types; it is syntactic.
+- Constant detection only resolves `const` / `static` items declared in the same file (and associated constants referenced as `Self::NAME`); values imported from other modules are treated as runtime data.
+- Guard detection is structural and only covers subtraction; it does not track guards across helper functions.
+- Unary negation and `abs` are not covered by this check.
 
 **Fixture:** `test-contracts/arithmetic-vulnerable/`, `test-contracts/arithmetic-safe/`
 
