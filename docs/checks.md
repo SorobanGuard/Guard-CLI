@@ -804,3 +804,9 @@ Passing a zero or negative token amount to a transfer or mint call can result in
 - Validation performed inside a helper function called by the flagged method is not visible to this check.
 
 **Fixture:** tests in `crates/checks/src/unchecked_token_amount.rs`
+
+## silent-overflow-fallback (Medium)
+
+Reports `checked_add`, `checked_sub`, `checked_mul`, `checked_div`, and related
+operations whose `Option` result is converted into a fallback value. Returning an
+overflow error or using a deliberate failure path prevents silent accounting drift.

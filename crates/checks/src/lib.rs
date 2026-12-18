@@ -29,6 +29,7 @@ pub mod unsafe_randomness;
 pub mod vec_growth;
 pub mod xc_input;
 pub mod zero_address;
+pub mod silent_overflow_fallback;
 pub mod unchecked_token_amount;
 pub mod uninitialized_storage_read;
 pub mod unprotected_contract_deployment;
@@ -70,6 +71,7 @@ pub use uninitialized_storage_read::UninitializedStorageReadCheck;
 pub use unprotected_contract_deployment::UnprotectedContractDeploymentCheck;
 pub use unprotected_token_mint::UnprotectedTokenMintCheck;
 pub use unprotected_upgrade::UnprotectedUpgradeCheck;
+pub use silent_overflow_fallback::SilentOverflowFallbackCheck;
 
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -230,6 +232,7 @@ fn all_checks_base() -> Vec<Box<dyn Check + Send + Sync>> {
         Box::new(ReentrancyRiskCheck),
         Box::new(MissingEventForAdminChangeCheck),
         Box::new(MissingInputLengthBoundCheck),
+        Box::new(SilentOverflowFallbackCheck),
     ]
 }
 

@@ -294,6 +294,10 @@ fn parse_fail_on(value: &str) -> Result<Severity, &str> {
     }
 }
 
+fn normalize_check_name(name: &str) -> String {
+    name.trim().to_ascii_lowercase().replace('_', "-")
+}
+
 fn main() {
     let cli = Cli::parse();
     match cli.command {
@@ -382,10 +386,11 @@ fn main() {
             };
 
             // Merge config disabled list with --disable-check flags.
-            let mut all_disabled: Vec<String> = cfg.checks.disabled.clone();
+            let mut all_disabled: Vec<String> = cfg.checks.disabled.iter().map(|name| normalize_check_name(name)).collect();
             for name in &disable_check {
-                if !all_disabled.contains(name) {
-                    all_disabled.push(name.clone());
+                let normalized = normalize_check_name(name);
+                if !all_disabled.contains(&normalized) {
+                    all_disabled.push(normalized);
                 }
             }
 
@@ -603,6 +608,7 @@ fn main() {
             println!("Wrote {}", config_path.display());
         }
         Commands::Explain { check_name } => {
+            let check_name = normalize_check_name(&check_name);
             let known = default_checks();
             if !known.iter().any(|c| c.name() == check_name) {
                 eprintln!(
@@ -1037,7 +1043,9 @@ fn list_checks_json() -> Result<String, serde_json::Error> {
 fn write_output(path: &Path, payload: &str) -> Result<(), std::io::Error> {
     // Match println! while avoiding a second newline when a static payload,
     // such as STARTER_CONFIG, is already newline-terminated.
-    fs::write(path, format!("{}\n", payload.trim_end_matches('\n')))
+    fs::write(path, format!("{}\n", payload.trim_end_matches('\n'))).map_err(|error| {
+        std::io::Error::new(error.kind(), format!("cannot write report to {}: {error}", path.display()))
+    })
 }
 
 /// Count findings bucketed by severity, returned as `(high, medium, low)`.
