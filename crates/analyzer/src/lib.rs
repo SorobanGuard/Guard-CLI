@@ -209,7 +209,7 @@ fn parse_allow_checks(line: &str) -> Option<Vec<String>> {
         .split(',')
         .map(str::trim)
         .filter(|name| !name.is_empty())
-        .map(ToOwned::to_owned)
+        .map(|name| name.trim().to_ascii_lowercase().replace('_', "-"))
         .collect();
     (!checks.is_empty()).then_some(checks)
 }
