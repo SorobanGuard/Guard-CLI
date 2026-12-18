@@ -82,3 +82,28 @@ fn scan_files_ignores_non_rust_paths_and_honors_excludes() {
 
     assert_eq!(scanned, 1);
 }
+
+#[test]
+fn scan_directory_skips_out_of_line_cfg_test_modules() {
+    let root = temp_root("cfg-test-mod");
+    write(
+        &root,
+        "src/lib.rs",
+        "#[cfg(test)]\nmod test;\n\npub fn bump() {}\n",
+    );
+    write(
+        &root,
+        "src/test.rs",
+        "extern crate std;\nconst ADMIN: &str = \"GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7\";\n",
+    );
+
+    let (findings, scanned, skipped, _) = scan_directory(&root, &[], &[]).unwrap();
+    fs::remove_dir_all(&root).unwrap();
+
+    assert_eq!(scanned, 1, "only src/lib.rs should be scanned");
+    assert_eq!(skipped, 1, "src/test.rs should be counted as skipped");
+    assert!(
+        findings.iter().all(|f| f.file_path != "src/test.rs"),
+        "test module must not be scanned as production code: {findings:?}"
+    );
+}

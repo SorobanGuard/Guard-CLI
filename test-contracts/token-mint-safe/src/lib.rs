@@ -1,5 +1,5 @@
 #![no_std]
-use soroban_sdk::{contract, contractimpl, Address, Env};
+use soroban_sdk::{contract, contractimpl, symbol_short, Address, Env};
 
 #[contract]
 pub struct TokenMintSafe;
@@ -17,10 +17,35 @@ impl EnvRequireAuthExt for Env {
     }
 }
 
+/// Helper that loads the admin address from instance storage. The
+/// `unprotected-token-mint` check must recognise a local initialised from a
+/// call to this helper as an admin variable (issue #1126).
+fn read_admin(env: &Env) -> Address {
+    env.storage()
+        .instance()
+        .get(&symbol_short!("admin"))
+        .unwrap()
+}
+
 #[contractimpl]
 impl TokenMintSafe {
     pub fn mint(env: Env, to: Address, amount: u128) {
         env.require_auth();
-        env.storage().instance().set(&soroban_sdk::symbol_short!("supply"), &amount);
+        env.storage().instance().set(&symbol_short!("supply"), &amount);
+    }
+
+    /// Helper-based admin mint: the admin is loaded through `read_admin` and
+    /// then authenticates. This must pass clean.
+    pub fn mint_admin(env: Env, to: Address, amount: u128) {
+        let admin = read_admin(&env);
+        admin.require_auth();
+        let balance: u128 = env
+            .storage()
+            .persistent()
+            .get(&to)
+            .unwrap_or(0);
+        env.storage()
+            .persistent()
+            .set(&to, &(balance + amount));
     }
 }

@@ -196,6 +196,36 @@ fn token_mint_fixtures() {
 }
 
 #[test]
+fn token_burn_fixtures() {
+    let (safe, _, _, safe_panics) =
+        scan_directory(&fixture_path("token-burn-safe"), &[], &[])
+            .unwrap_or_else(|error| panic!("failed to scan token-burn-safe: {error}"));
+    assert!(
+        safe_panics.is_empty(),
+        "no check should panic on token-burn-safe; got: {safe_panics:#?}"
+    );
+    assert!(
+        safe.iter()
+            .all(|finding| finding.check_name != "unprotected-token-mint"),
+        "token-burn-safe unexpectedly produced unprotected-token-mint; findings: {safe:#?}"
+    );
+
+    let (vulnerable, _, _, vulnerable_panics) =
+        scan_directory(&fixture_path("token-burn-vulnerable"), &[], &[])
+            .unwrap_or_else(|error| panic!("failed to scan token-burn-vulnerable: {error}"));
+    assert!(
+        vulnerable_panics.is_empty(),
+        "no check should panic on token-burn-vulnerable; got: {vulnerable_panics:#?}"
+    );
+    assert!(
+        vulnerable
+            .iter()
+            .any(|finding| finding.check_name == "unprotected-token-mint"),
+        "token-burn-vulnerable did not produce unprotected-token-mint; findings: {vulnerable:#?}"
+    );
+}
+
+#[test]
 fn token_amount_fixtures() {
     assert_fixture_pair("token-amount", "unchecked-token-amount");
 }
