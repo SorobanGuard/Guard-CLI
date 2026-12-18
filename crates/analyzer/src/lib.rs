@@ -419,7 +419,8 @@ fn collect_scan_results<T>(results: Vec<Result<T, ScanError>>) -> Result<Vec<T>,
 fn compile_globs(patterns: &[String]) -> Result<Vec<glob::Pattern>, ScanError> {
     let mut compiled = Vec::with_capacity(patterns.len());
     for p in patterns {
-        match glob::Pattern::new(p) {
+        let normalized = p.strip_prefix("./").unwrap_or(p);
+        match glob::Pattern::new(normalized) {
             Ok(pattern) => compiled.push(pattern),
             Err(e) => {
                 return Err(ScanError::InvalidGlobPattern {

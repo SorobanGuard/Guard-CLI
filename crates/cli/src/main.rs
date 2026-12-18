@@ -64,6 +64,9 @@ enum Commands {
         /// Exit code 1 when findings at or above this severity are found (high|medium|low, default: high)
         #[arg(long)]
         fail_on: Option<String>,
+        /// Exit code 2 when no Rust files are selected by the scan path and filters
+        #[arg(long)]
+        fail_on_empty: bool,
         /// Disable a named check (may be repeated)
         #[arg(long, value_name = "CHECK")]
         disable_check: Vec<String>,
@@ -119,6 +122,7 @@ struct ScanOptions {
     exclude: Vec<String>,
     includes: Vec<String>,
     max_findings: usize,
+    fail_on_empty: bool,
 }
 
 /// Whether scan results should be printed. `--quiet` suppresses output only while the
@@ -137,6 +141,12 @@ fn run_scan(
 ) -> i32 {
     match scan_directory_with_checks(&opts.path, &opts.exclude, &opts.includes, active_checks) {
         Ok((results, files_scanned, files_skipped, _check_panics)) => {
+            if files_scanned == 0 {
+                eprintln!("warning: scan selected no Rust files; check the path and include/exclude filters");
+                if opts.fail_on_empty {
+                    return 2;
+                }
+            }
             let findings: Vec<Finding> = results.into_iter().flat_map(|r| r.findings).collect();
             let should_fail = findings.iter().any(|f| f.severity <= opts.fail_threshold);
 
@@ -309,6 +319,7 @@ fn main() {
             include,
             exclude,
             fail_on,
+            fail_on_empty,
             disable_check,
             watch,
             no_clear,
@@ -425,6 +436,7 @@ fn main() {
                 exclude: exclude.clone(),
                 includes: include.clone(),
                 max_findings,
+                fail_on_empty: fail_on_empty || cfg.scan.fail_on_empty,
             };
 
             // Run the initial scan.

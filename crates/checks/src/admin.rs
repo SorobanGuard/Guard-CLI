@@ -30,11 +30,19 @@ const SENSITIVE_NAMES: &[&str] = &[
     "renounce_ownership",
     "destroy",
     "kill",
+    "clawback",
+    "set_authorized",
+    "add_admin",
+    "remove_admin",
+    "set_oracle",
+    "set_fee_recipient",
+    "set_treasury",
+    "set_operator",
 ];
 
 /// Prefixes that mark a function as sensitive (e.g., `set_admin_fee`, `pause_withdrawals`,
 /// `emergency_shutdown`).
-const SENSITIVE_PREFIXES: &[&str] = &["set_admin", "pause_", "emergency_"];
+const SENSITIVE_PREFIXES: &[&str] = &["set_admin", "pause_", "emergency_", "set_oracle", "set_fee_recipient", "set_treasury", "set_operator"];
 
 /// `pub` methods whose name matches a sensitive admin pattern and whose body never calls
 /// `require_auth` or `require_auth_for_args` (any receiver).
