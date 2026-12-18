@@ -196,6 +196,16 @@ fn token_mint_fixtures() {
 }
 
 #[test]
+fn contract_funds_fixtures() {
+    assert_fixture_pair("contract-funds", "missing-require-auth");
+}
+
+#[test]
+fn sac_mint_fixtures() {
+    assert_fixture_pair("sac-mint", "unprotected-token-mint");
+}
+
+#[test]
 fn token_amount_fixtures() {
     assert_fixture_pair("token-amount", "unchecked-token-amount");
 }

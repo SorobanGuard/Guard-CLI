@@ -28,24 +28,36 @@ impl Check for MissingRequireAuthCheck {
             let address_params = address_param_names(&method.sig);
             let mut scan = FuncBodyScan::new(env_param.as_deref(), address_params);
             scan.visit_block(&method.block);
-            if !scan.storage_write || scan.env_require_auth || scan.auth_helper_called {
+            if !(scan.storage_write || scan.token_movement)
+                || scan.env_require_auth
+                || scan.auth_helper_called
+            {
                 continue;
             }
-            let line = first_storage_write_line(&method.block)
+            let line = first_sink_line(&method.block)
                 .unwrap_or_else(|| method.sig.ident.span().start().line);
             let fn_name = method.sig.ident.to_string();
             let env_name = env_param.as_deref().unwrap_or("env");
+            let description = if scan.storage_write {
+                format!(
+                    "Method `{fn_name}` writes to `{env_name}.storage()` but does not call \
+                     `{env_name}.require_auth()`. Callers may mutate contract state without proving \
+                     they are authorized."
+                )
+            } else {
+                format!(
+                    "Method `{fn_name}` moves contract-held tokens (token transfer/burn/mint) but \
+                     does not call `{env_name}.require_auth()`. Callers may drain contract funds \
+                     without proving they are authorized."
+                )
+            };
             out.push(Finding {
                 check_name: CHECK_NAME.to_string(),
                 severity: Severity::High,
                 file_path: String::new(),
                 line,
                 function_name: fn_name.clone(),
-                description: format!(
-                    "Method `{fn_name}` writes to `{env_name}.storage()` but does not call \
-                     `{env_name}.require_auth()`. Callers may mutate contract state without proving \
-                     they are authorized."
-                ),
+                description,
                 rule_url: Some(
                     "https://github.com/SorobanGuard/Guard-CLI/blob/main/docs/checks.md#missing-require-auth-high"
                         .to_string(),
@@ -102,11 +114,99 @@ fn address_local_binding(pat: &Pat) -> Option<String> {
     }
 }
 
+/// Token-client methods that move funds held by the contract.
+fn is_token_movement_method(name: &str) -> bool {
+    matches!(
+        name,
+        "transfer" | "transfer_from" | "burn" | "mint" | "clawback"
+    )
+}
+
+/// True when the expression refers to the current contract address, e.g.
+/// `env.current_contract_address()` or `&env.current_contract_address()`.
+fn is_current_contract_address(expr: &Expr, env_name: &str) -> bool {
+    let expr = match expr {
+        Expr::Reference(r) => &*r.expr,
+        other => other,
+    };
+    let call = match expr {
+        Expr::MethodCall(m) => m,
+        _ => return false,
+    };
+    if call.method != "current_contract_address" {
+        return false;
+    }
+    matches!(&*call.receiver, Expr::Path(p) if p.path.is_ident(env_name))
+}
+
+/// True when the expression is a caller-supplied `Address` (a parameter or a
+/// local bound from one).
+fn is_caller_address(
+    expr: &Expr,
+    address_names: &[String],
+    address_locals: &HashSet<String>,
+) -> bool {
+    let expr = match expr {
+        Expr::Reference(r) => &*r.expr,
+        other => other,
+    };
+    match expr {
+        Expr::Path(p) => {
+            if let Some(ident) = p.path.get_ident() {
+                let name = ident.to_string();
+                address_names.iter().any(|n| n == &name) || address_locals.contains(&name)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// True when a token-client call moves contract-held funds: the source is
+/// `env.current_contract_address()` or the receiver is a caller-supplied `Address`.
+fn is_token_movement_call(
+    m: &ExprMethodCall,
+    env_name: &str,
+    address_names: &[String],
+    address_locals: &HashSet<String>,
+) -> bool {
+    if !is_token_movement_method(&m.method.to_string()) {
+        return false;
+    }
+    let mut args = m.args.iter();
+    let first = args.next();
+    let second = args.next();
+    // `transfer(from, to, amount)` / `transfer_from(spender, from, to, amount)` /
+    // `burn(from, amount)` / `mint(to, amount)` / `clawback(from, to, amount)`.
+    let source = match m.method.to_string().as_str() {
+        "transfer_from" => second,
+        _ => first,
+    };
+    let receiver = match m.method.to_string().as_str() {
+        "transfer" | "transfer_from" | "clawback" => second,
+        "mint" => first,
+        _ => None,
+    };
+    if let Some(src) = source {
+        if is_current_contract_address(src, env_name) {
+            return true;
+        }
+    }
+    if let Some(recv) = receiver {
+        if is_caller_address(recv, address_names, address_locals) {
+            return true;
+        }
+    }
+    false
+}
+
 struct FuncBodyScan {
     env_name: String,
     address_names: Vec<String>,
     address_locals: HashSet<String>,
     storage_write: bool,
+    token_movement: bool,
     env_require_auth: bool,
     auth_helper_called: bool,
 }
@@ -118,6 +218,7 @@ impl FuncBodyScan {
             address_names,
             address_locals: HashSet::new(),
             storage_write: false,
+            token_movement: false,
             env_require_auth: false,
             auth_helper_called: false,
         }
@@ -138,6 +239,14 @@ impl<'ast> Visit<'ast> for FuncBodyScan {
         if is_storage_mutation_call(i) {
             self.storage_write = true;
         }
+        if is_token_movement_call(
+            i,
+            &self.env_name,
+            &self.address_names,
+            &self.address_locals,
+        ) {
+            self.token_movement = true;
+        }
         if is_env_require_auth(i, &self.env_name, &self.address_names, &self.address_locals) {
             self.env_require_auth = true;
         }
@@ -149,21 +258,37 @@ impl<'ast> Visit<'ast> for FuncBodyScan {
     }
 }
 
-struct FirstStorageWrite {
+struct FirstSink {
     line: Option<usize>,
+    env_name: String,
+    address_names: Vec<String>,
+    address_locals: HashSet<String>,
 }
 
-impl<'ast> Visit<'ast> for FirstStorageWrite {
+impl<'ast> Visit<'ast> for FirstSink {
     fn visit_expr_method_call(&mut self, i: &'ast ExprMethodCall) {
-        if self.line.is_none() && is_storage_mutation_call(i) {
+        if self.line.is_none()
+            && (is_storage_mutation_call(i)
+                || is_token_movement_call(
+                    i,
+                    &self.env_name,
+                    &self.address_names,
+                    &self.address_locals,
+                ))
+        {
             self.line = Some(i.span().start().line);
         }
         visit::visit_expr_method_call(self, i);
     }
 }
 
-fn first_storage_write_line(block: &Block) -> Option<usize> {
-    let mut v = FirstStorageWrite { line: None };
+fn first_sink_line(block: &Block) -> Option<usize> {
+    let mut v = FirstSink {
+        line: None,
+        env_name: "env".to_string(),
+        address_names: Vec::new(),
+        address_locals: HashSet::new(),
+    };
     v.visit_block(block);
     v.line
 }
@@ -261,6 +386,55 @@ impl Contract {
         let from: Address = user;
         from.require_auth();
         env.storage().persistent().set(&Symbol::new(&env, "bal"), &amount);
+    }
+}
+"#,
+        )?;
+        assert!(hits.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn flags_transfer_from_contract_address_without_auth() -> Result<(), syn::Error> {
+        let hits = run_on_src(
+            r#"
+use soroban_sdk::{contractimpl, token, Address, Env};
+
+pub struct Vault;
+
+#[contractimpl]
+impl Vault {
+    pub fn sweep(env: Env, to: Address) {
+        let t: Address = env.storage().instance().get(&Key::Token).unwrap();
+        let c = token::Client::new(&env, &t);
+        let bal = c.balance(&env.current_contract_address());
+        c.transfer(&env.current_contract_address(), &to, &bal);
+    }
+}
+"#,
+        )?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].function_name, "sweep");
+        assert_eq!(hits[0].severity, Severity::High);
+        assert_eq!(hits[0].check_name, CHECK_NAME);
+        Ok(())
+    }
+
+    #[test]
+    fn passes_transfer_from_contract_address_with_admin_auth() -> Result<(), syn::Error> {
+        let hits = run_on_src(
+            r#"
+use soroban_sdk::{contractimpl, token, Address, Env};
+
+pub struct Vault;
+
+#[contractimpl]
+impl Vault {
+    pub fn sweep(env: Env, admin: Address, to: Address, amount: i128) {
+        admin.require_auth();
+        let t: Address = env.storage().instance().get(&Key::Token).unwrap();
+        let c = token::Client::new(&env, &t);
+        c.transfer(&env.current_contract_address(), &to, &amount);
     }
 }
 "#,

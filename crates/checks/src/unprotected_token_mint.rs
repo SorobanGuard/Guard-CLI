@@ -8,7 +8,9 @@ use syn::visit::{self, Visit};
 use syn::{Block, Expr, ExprMethodCall};
 
 const CHECK_NAME: &str = "unprotected-token-mint";
-const MINT_NAMES: &[&str] = &["mint", "burn", "issue", "redeem", "create_tokens"];
+const MINT_SEGMENTS: &[&str] = &["mint", "burn", "issue", "redeem"];
+const MINT_EXACT_NAMES: &[&str] = &["create_tokens"];
+const CLIENT_SINK_METHODS: &[&str] = &["mint", "burn", "clawback", "set_admin", "set_authorized"];
 
 pub struct UnprotectedTokenMintCheck;
 
@@ -61,7 +63,11 @@ impl Check for UnprotectedTokenMintCheck {
 }
 
 fn is_mint_name(name: &str) -> bool {
-    MINT_NAMES.contains(&name)
+    if MINT_EXACT_NAMES.contains(&name) {
+        return true;
+    }
+    name.split('_')
+        .any(|segment| MINT_SEGMENTS.contains(&segment))
 }
 
 fn first_storage_mutation_line(block: &Block) -> Option<usize> {
@@ -79,13 +85,47 @@ impl<'ast> Visit<'ast> for StorageMutationVisitor {
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
         if self.line.is_none() {
             let name = node.method.to_string();
-            if matches!(name.as_str(), "set" | "remove" | "extend_ttl" | "bump" | "append")
-                && receiver_chain_contains_storage(&node.receiver)
-            {
+            let is_storage_mutation =
+                matches!(name.as_str(), "set" | "remove" | "extend_ttl" | "bump" | "append")
+                    && receiver_chain_contains_storage(&node.receiver);
+            let is_client_sink = CLIENT_SINK_METHODS.contains(&name.as_str())
+                && receiver_is_token_client(&node.receiver);
+            if is_storage_mutation || is_client_sink {
                 self.line = Some(node.span().start().line);
             }
         }
         visit::visit_expr_method_call(self, node);
+    }
+}
+
+fn receiver_is_token_client(receiver: &Expr) -> bool {
+    let mut found = false;
+    let mut v = ClientReceiverVisitor { found: &mut found };
+    v.visit_expr(receiver);
+    found
+}
+
+struct ClientReceiverVisitor<'a> {
+    found: &'a mut bool,
+}
+
+impl<'ast> Visit<'ast> for ClientReceiverVisitor<'_> {
+    fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+        if *self.found {
+            return;
+        }
+        let segments: Vec<String> = node
+            .path
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect();
+        if segments.iter().any(|s| s == "StellarAssetClient" || s == "Client")
+            || segments.iter().any(|s| s.ends_with("Client"))
+        {
+            *self.found = true;
+        }
+        visit::visit_expr_path(self, node);
     }
 }
 
@@ -275,6 +315,90 @@ impl C {
         let admin: Address = env.storage().instance().get(&0).unwrap();
         admin.require_auth();
         env.storage().instance().set(&0, &amount);
+    }
+}
+        "#;
+        let file = parse_file(src)?;
+        let check = UnprotectedTokenMintCheck;
+        let findings = check.run(&file, src);
+        assert!(findings.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn flags_segment_based_mint_names() -> Result<(), syn::Error> {
+        for fn_name in ["mint_to", "burn_from", "batch_mint", "admin_mint"] {
+            let src = format!(
+                r#"
+#[contractimpl]
+impl C {{
+    pub fn {}(env: Env, to: Address, amount: i128) {{
+        env.storage().persistent().set(&to, &amount);
+    }}
+}}
+                "#,
+                fn_name
+            );
+            let file = parse_file(&src)?;
+            let check = UnprotectedTokenMintCheck;
+            let findings = check.run(&file, &src);
+            assert_eq!(findings.len(), 1, "expected finding for {}", fn_name);
+            assert_eq!(findings[0].function_name, fn_name);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ignores_non_segment_mint_substrings() -> Result<(), syn::Error> {
+        for fn_name in ["get_minted_total", "minter_count", "administer", "mintage"] {
+            let src = format!(
+                r#"
+#[contractimpl]
+impl C {{
+    pub fn {}(env: Env, to: Address, amount: i128) {{
+        env.storage().persistent().set(&to, &amount);
+    }}
+}}
+                "#,
+                fn_name
+            );
+            let file = parse_file(&src)?;
+            let check = UnprotectedTokenMintCheck;
+            let findings = check.run(&file, &src);
+            assert!(findings.is_empty(), "unexpected finding for {}", fn_name);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn flags_unprotected_sac_client_mint() -> Result<(), syn::Error> {
+        let src = r#"
+#[contractimpl]
+impl C {
+    pub fn mint_via_sac(env: Env, sac: Address, to: Address, amount: i128) {
+        let c = token::StellarAssetClient::new(&env, &sac);
+        c.mint(&to, &amount);
+    }
+}
+        "#;
+        let file = parse_file(src)?;
+        let check = UnprotectedTokenMintCheck;
+        let findings = check.run(&file, src);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].function_name, "mint_via_sac");
+        Ok(())
+    }
+
+    #[test]
+    fn passes_protected_sac_client_mint() -> Result<(), syn::Error> {
+        let src = r#"
+#[contractimpl]
+impl C {
+    pub fn mint_via_sac(env: Env, sac: Address, to: Address, amount: i128) {
+        let admin: Address = env.storage().instance().get(&0).unwrap();
+        admin.require_auth();
+        let c = token::StellarAssetClient::new(&env, &sac);
+        c.mint(&to, &amount);
     }
 }
         "#;

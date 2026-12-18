@@ -12,20 +12,23 @@ This document describes what each Soroban Guard Core check looks for and why it 
 
 In an `impl` block marked with `#[contractimpl]` or `#[soroban_sdk::contractimpl]`, any function whose body:
 
-1. Performs a storage mutation through `env.storage()` (heuristic: method `set`, `remove`, or `append` on a receiver chain that includes `.storage()`), and  
+1. Performs a state-changing sink, where a sink is either:
+   - a storage mutation through `env.storage()` (heuristic: method `set`, `remove`, or `append` on a receiver chain that includes `.storage()`), or
+   - a token-client call to `transfer`, `transfer_from`, `burn`, `mint`, or `clawback` whose source is `env.current_contract_address()` (the contract's own funds) or whose receiver is a caller-supplied `Address` parameter, and
 2. Never calls `env.require_auth()` (parameter name **`env`**: `env.require_auth()`).
 
 **Why it matters**
 
-Contract state updates should be gated. This rule recognizes both `env.require_auth()` and `env.require_auth_for_args(…)` as valid auth gates.
+Contract state updates and movements of contract-held funds should be gated. A function that pays out tokens the contract holds without touching storage is just as exploitable as one that writes storage: anyone can call it and drain the contract. This rule recognizes both `env.require_auth()` and `env.require_auth_for_args(…)` as valid auth gates.
 
 **Limitations**
 
 - Only the `Env` binding named `env` counts.
 - Static analysis cannot see auth hidden in helpers.
 - `extend_ttl`/`bump` are not treated as storage mutations: extending a ledger entry's TTL does not change the stored value, cannot move funds, and cannot escalate privilege, so it is not a write this check cares about.
+- Token-client sink detection is syntactic: it matches the method name and the source/receiver expression (`env.current_contract_address()` or a parameter of type `Address`), not the resolved token type.
 
-**Fixture:** `test-contracts/vulnerable/`, `test-contracts/safe/`
+**Fixture:** `test-contracts/vulnerable/`, `test-contracts/safe/`, `test-contracts/contract-funds-vulnerable/`, `test-contracts/contract-funds-safe/`
 
 ---
 
@@ -482,7 +485,9 @@ Attempting a transfer without verifying the sender has sufficient funds can caus
 
 **What it detects**
 
-Public (`pub fn`) methods in `#[contractimpl]` whose name contains `mint`, `burn`, `issue`, `redeem`, or `create_tokens`, and whose body contains **no** call to `require_auth` or `require_auth_for_args` on any receiver.
+Public (`pub fn`) methods in `#[contractimpl]` whose name matches a mint-class keyword on a snake_case segment boundary — a segment equal to, starting with, or ending with `mint`, `burn`, `issue`, or `redeem` (e.g. `mint`, `mint_to`, `burn_from`, `batch_mint`, `admin_mint`, `create_tokens`) — and whose body contains **no** call to `require_auth` or `require_auth_for_args` on any receiver.
+
+The sink may be either a storage mutation (`set`, `remove`, `extend_ttl`, `bump`, `append`) or a cross-contract mint-class call — `.mint()`, `.burn()`, `.clawback()`, `.set_admin()`, or `.set_authorized()` — on a `token::StellarAssetClient` / `token::Client` / `*Client` receiver. Contracts that wrap a Stellar Asset Contract and mint through a client perform no storage write, so the client call itself is treated as the sink.
 
 **Why it matters**
 
@@ -490,11 +495,12 @@ Token supply operations are among the most sensitive entrypoints in a Soroban co
 
 **Limitations**
 
-- Name-based heuristic only: functions that perform minting logic under a different name (e.g. `distribute`, `award`) are not detected.
+- Name-based heuristic only: functions that perform minting logic under a different name (e.g. `distribute`, `award`) are not detected. Matching is segment-based, so accidental substrings such as `administer` or `mintage` are not flagged.
 - Any `require_auth` / `require_auth_for_args` call anywhere in the method body clears the finding, even if it is inside a branch that is never reached in practice.
 - Does not verify that the caller being authenticated is actually a trusted admin; a contract that calls `require_auth()` on the wrong address still passes this check.
+- Cross-contract sink detection is syntactic: it matches the method name and a `*Client` receiver, not the resolved client type.
 
-**Fixture:** `test-contracts/token-mint-vulnerable/`, `test-contracts/token-mint-safe/`
+**Fixture:** `test-contracts/token-mint-vulnerable/`, `test-contracts/token-mint-safe/`, `test-contracts/sac-mint-vulnerable/`, `test-contracts/sac-mint-safe/`
 
 ---
 

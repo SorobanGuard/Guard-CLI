@@ -109,3 +109,39 @@ fn no_config_flag_disables_discovery() {
     assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn invalid_utf8_after_line_five_does_not_abort_scan() {
+    let root = temporary_directory("invalid-utf8-late");
+    std::fs::create_dir_all(root.join("contract/src")).unwrap();
+    // A valid contract that should still be reported on.
+    std::fs::write(
+        root.join("contract/src/lib.rs"),
+        "pub fn vulnerable() { let _ = soroban_sdk::token::Client::new; }\n",
+    )
+    .unwrap();
+    // A file whose invalid UTF-8 byte appears well after the 5-line header probe.
+    let mut bad = Vec::new();
+    for i in 0..50 {
+        bad.extend_from_slice(format!("// line {i}\n").as_bytes());
+    }
+    bad.push(0xFF);
+    bad.extend_from_slice(b"\n");
+    std::fs::write(root.join("contract/src/bad.rs"), bad).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_soroban-guard"))
+        .args(["scan", "contract"])
+        .current_dir(&root)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_ne!(output.status.code(), Some(2), "scan aborted: {stderr}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        combined.contains("vulnerable") || combined.contains("lib.rs"),
+        "expected findings from valid file, got: {combined}"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}

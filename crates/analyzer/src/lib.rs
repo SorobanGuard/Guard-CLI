@@ -8,7 +8,6 @@ use serde::Serialize;
 use soroban_guard_checks::util::contractimpl_functions_with_type_excluding_test;
 use soroban_guard_checks::{default_checks, Check, Finding};
 use std::collections::HashSet;
-use std::io::BufRead;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use syn::spanned::Spanned;
@@ -174,26 +173,38 @@ struct Suppressions {
     function_checks: HashSet<(String, String, String)>,
 }
 
-fn has_generated_file_header(path: &Path) -> Result<bool, std::io::Error> {
-    let file = std::fs::File::open(path)?;
-    let mut reader = std::io::BufReader::new(file);
-    let mut line = String::new();
-
-    for _ in 0..5 {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            break;
-        }
+/// Whether the first five lines of `content` carry a generated-file header.
+///
+/// Operates on already-decoded source so the header probe and the check runner
+/// share a single read of the file (issue #1077).
+fn has_generated_file_header(content: &str) -> bool {
+    for line in content.lines().take(5) {
         let trimmed = line.trim_start();
         if trimmed.starts_with("// @generated")
             || trimmed.starts_with("// Code generated")
             || trimmed.starts_with("// DO NOT EDIT")
         {
-            return Ok(true);
+            return true;
         }
     }
 
-    Ok(false)
+    false
+}
+
+/// Read a source file exactly once and decode it as UTF-8.
+///
+/// Invalid UTF-8 is reported as a per-file [`ScanError::IoRead`] with an
+/// `InvalidData` source, regardless of which line the bad byte is on, so the
+/// caller can warn and skip the file instead of aborting the whole scan.
+fn read_source_file(path: &Path) -> Result<String, ScanError> {
+    let bytes = std::fs::read(path).map_err(|e| ScanError::IoRead {
+        path: path.to_path_buf(),
+        source: e,
+    })?;
+    String::from_utf8(bytes).map_err(|e| ScanError::IoRead {
+        path: path.to_path_buf(),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, e),
+    })
 }
 
 /// Parses `// soroban-guard: allow(a, b)`. Whitespace is optional after `//` and on
@@ -434,8 +445,9 @@ fn compile_globs(patterns: &[String]) -> Result<Vec<glob::Pattern>, ScanError> {
 
 /// Result of applying the shared source-file filter to one candidate path.
 enum PathVerdict {
-    /// A `.rs` file that passed every filter and should be scanned.
-    Scan,
+    /// A `.rs` file that passed every filter and should be scanned, with its
+    /// already-decoded source so it is only read once.
+    Scan(String),
     /// A `.rs` file omitted because it carries a generated-file header.
     GeneratedSkip,
     /// Not a `.rs` file, or excluded by an exclude/include glob.
@@ -466,29 +478,44 @@ fn classify_rust_path(
     if !include_patterns.is_empty() && !glob_hit(include_patterns, label, path) {
         return Ok(PathVerdict::Reject);
     }
-    if has_generated_file_header(path)? {
+    let content = read_source_file(path)?;
+    if has_generated_file_header(&content) {
         return Ok(PathVerdict::GeneratedSkip);
     }
-    Ok(PathVerdict::Scan)
+    Ok(PathVerdict::Scan(content))
+}
+
+/// A source file selected for scanning, together with its decoded content so it
+/// is read exactly once (issue #1077).
+struct SelectedSource {
+    path: PathBuf,
+    content: String,
 }
 
 /// Collect `.rs` paths under `root`, applying exclude/include glob filters and skipping
-/// files that carry a generated-file header. Returns `(paths, files_skipped)` where
+/// files that carry a generated-file header. Returns `(sources, files_skipped)` where
 /// `files_skipped` is the count of files omitted due to the generated-file header.
 fn collect_rust_paths(
     root: &Path,
     excludes: &[String],
     includes: &[String],
-) -> Result<(Vec<PathBuf>, usize), ScanError> {
+) -> Result<(Vec<SelectedSource>, usize), ScanError> {
     let exclude_patterns = compile_globs(excludes)?;
     let include_patterns = compile_globs(includes)?;
 
     if root.is_file() {
-        return Ok((vec![root.to_path_buf()], 0));
+        let content = read_source_file(root)?;
+        return Ok((
+            vec![SelectedSource {
+                path: root.to_path_buf(),
+                content,
+            }],
+            0,
+        ));
     }
 
     let mut files_skipped = 0;
-    let mut paths = Vec::new();
+    let mut sources = Vec::new();
     for entry in WalkDir::new(root).follow_links(false).into_iter() {
         let entry = match entry {
             Ok(e) => e,
@@ -522,12 +549,16 @@ fn collect_rust_paths(
         }
         let label = path.strip_prefix(root).unwrap_or(path);
         match classify_rust_path(path, label, &exclude_patterns, &include_patterns) {
-            Ok(PathVerdict::Scan) => paths.push(path.to_path_buf()),
+            Ok(PathVerdict::Scan(content)) => sources.push(SelectedSource {
+                path: path.to_path_buf(),
+                content,
+            }),
             Ok(PathVerdict::GeneratedSkip) => files_skipped += 1,
             Ok(PathVerdict::Reject) => {}
             // An unreadable file must not abort the whole scan (a `0600` file in a shared
-            // checkout, a broken symlink, a race with WalkDir's listing). Warn naming the
-            // path and skip it, matching the warn-and-continue precedent for check panics.
+            // checkout, a broken symlink, a race with WalkDir's listing, or invalid UTF-8
+            // anywhere in the file). Warn naming the path and skip it, matching the
+            // warn-and-continue precedent for check panics.
             Err(e) => {
                 warn_skipping_unreadable(path, e);
                 continue;
@@ -535,7 +566,7 @@ fn collect_rust_paths(
         }
     }
 
-    Ok((paths, files_skipped))
+    Ok((sources, files_skipped))
 }
 
 /// Report a file that could not be classified (unreadable, vanished, a broken
@@ -555,26 +586,23 @@ fn warn_skipping_unreadable(path: &Path, e: ScanError) {
 
 fn run_checks_for_file(
     path: &Path,
+    content: &str,
     root: &Path,
     checks: &[Box<dyn Check + Send + Sync>],
 ) -> Result<(Vec<Finding>, Vec<ScanError>), ScanError> {
-    let content = std::fs::read_to_string(path).map_err(|e| ScanError::IoRead {
-        path: path.to_path_buf(),
-        source: e,
-    })?;
-    let syn_file = syn::parse_file(&content).map_err(|e| ScanError::Parse {
+    let syn_file = syn::parse_file(content).map_err(|e| ScanError::Parse {
         path: path.to_path_buf(),
         message: e.to_string(),
     })?;
     let file_label = file_label(path, root);
     let fn_spans = build_fn_spans(&syn_file);
-    let suppressions = parse_suppressions(&content, &fn_spans);
+    let suppressions = parse_suppressions(content, &fn_spans);
 
     let mut findings: Vec<Finding> = Vec::new();
     let mut check_panics: Vec<ScanError> = Vec::new();
     for check in checks {
         let check_name = check.name().to_string();
-        match catch_unwind(AssertUnwindSafe(|| check.run(&syn_file, &content))) {
+        match catch_unwind(AssertUnwindSafe(|| check.run(&syn_file, content))) {
             Ok(mut hits) => {
                 for finding in &mut hits {
                     finding.file_path.clone_from(&file_label);
@@ -636,13 +664,13 @@ pub fn scan_directory(
 ) -> Result<(Vec<Finding>, usize, usize, Vec<ScanError>), ScanError> {
     let root = canonicalize_root(root)?;
     let checks = default_checks();
-    let (paths, files_skipped) = collect_rust_paths(&root, excludes, includes)?;
-    let files_scanned = paths.len();
+    let (sources, files_skipped) = collect_rust_paths(&root, excludes, includes)?;
+    let files_scanned = sources.len();
 
     let (collected, panics): (Vec<Vec<Finding>>, Vec<Vec<ScanError>>) = collect_scan_results(
-        paths
+        sources
             .par_iter()
-            .map(|path| run_checks_for_file(path, &root, &checks))
+            .map(|source| run_checks_for_file(&source.path, &source.content, &root, &checks))
             .collect(),
     )?
     .into_iter()
@@ -673,14 +701,15 @@ pub fn scan_directory_with_checks(
     checks: &[Box<dyn Check + Send + Sync>],
 ) -> Result<(Vec<FileScanResult>, usize, usize, Vec<ScanError>), ScanError> {
     let root = canonicalize_root(root)?;
-    let (paths, files_skipped) = collect_rust_paths(&root, excludes, includes)?;
-    let files_scanned = paths.len();
+    let (sources, files_skipped) = collect_rust_paths(&root, excludes, includes)?;
+    let files_scanned = sources.len();
 
-    let per_file = paths
+    let per_file = sources
         .par_iter()
-        .map(|path| {
-            let (findings, check_panics) = run_checks_for_file(path, &root, checks)?;
-            let file_label = file_label(path, &root);
+        .map(|source| {
+            let (findings, check_panics) =
+                run_checks_for_file(&source.path, &source.content, &root, checks)?;
+            let file_label = file_label(&source.path, &root);
             Ok((
                 FileScanResult {
                     file_path: file_label,
@@ -782,7 +811,10 @@ pub fn scan_files(
         let path_canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let label = path_canon.strip_prefix(&root).unwrap_or(&path_canon);
         match classify_rust_path(&path_canon, label, &exclude_patterns, &include_patterns) {
-            Ok(PathVerdict::Scan) => selected.push(path_canon),
+            Ok(PathVerdict::Scan(content)) => selected.push(SelectedSource {
+                path: path_canon,
+                content,
+            }),
             Ok(PathVerdict::GeneratedSkip) => files_skipped += 1,
             Ok(PathVerdict::Reject) => {}
             // Same as `scan_directory`: one unreadable path in the list is
@@ -797,7 +829,7 @@ pub fn scan_files(
     let (collected, panics): (Vec<Vec<Finding>>, Vec<Vec<ScanError>>) = collect_scan_results(
         selected
             .par_iter()
-            .map(|path| run_checks_for_file(path, &root, &checks))
+            .map(|source| run_checks_for_file(&source.path, &source.content, &root, &checks))
             .collect(),
     )?
     .into_iter()
@@ -1376,6 +1408,69 @@ mod tests {
                 other => panic!("expected ScanError::Multiple, got {other:?}"),
             }
         }
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Issue #1077: invalid UTF-8 must be handled identically no matter which
+    /// line the bad byte is on — the file is skipped with a warning and the
+    /// other files in the directory are still scanned.
+    #[test]
+    fn invalid_utf8_is_skipped_consistently_regardless_of_line() {
+        let root = std::env::temp_dir().join(format!(
+            "soroban-guard-invalid-utf8-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        let good = root.join("src/good.rs");
+        fs::write(
+            &good,
+            "#[contract]\npub struct C;\n#[contractimpl]\nimpl C {\n    pub fn bump(env: Env) {\n        env.storage().instance().set(&1u32, &2u32);\n    }\n}\n",
+        )
+        .unwrap();
+
+        // Invalid UTF-8 on line 1.
+        let bad_first = root.join("src/bad_first.rs");
+        let mut bytes = vec![0xFF, b'\n'];
+        bytes.extend_from_slice(b"pub fn f() {}\n");
+        fs::write(&bad_first, &bytes).unwrap();
+
+        // Invalid UTF-8 on line 50.
+        let bad_late = root.join("src/bad_late.rs");
+        let mut bytes = Vec::new();
+        for i in 0..49 {
+            bytes.extend_from_slice(format!("// filler line {i}\n").as_bytes());
+        }
+        bytes.push(0xFF);
+        bytes.extend_from_slice(b"\npub fn g() {}\n");
+        fs::write(&bad_late, &bytes).unwrap();
+
+        let checks: Vec<Box<dyn soroban_guard_checks::Check + Send + Sync>> =
+            vec![Box::new(soroban_guard_checks::MissingRequireAuthCheck)];
+        let (results, files_scanned, _, check_panics) =
+            scan_directory_with_checks(&root, &[], &[], &checks)
+                .expect("invalid UTF-8 must not abort the scan");
+
+        assert_eq!(
+            files_scanned, 1,
+            "only the valid file should be scanned; both bad files skipped"
+        );
+        assert!(check_panics.is_empty());
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].file_path, "src/good.rs");
+        assert!(
+            results[0]
+                .findings
+                .iter()
+                .any(|f| f.check_name == "missing-require-auth"),
+            "expected a finding from the readable file, got {:?}",
+            results[0].findings
+        );
 
         fs::remove_dir_all(root).unwrap();
     }
