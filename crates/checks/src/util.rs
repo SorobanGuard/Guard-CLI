@@ -243,6 +243,63 @@ mod integration {
         assert_eq!(pat_ident_name(&pat), None);
         Ok(())
     }
+
+    #[test]
+    fn keyword_segment_matcher_matches_whole_segments_only() {
+        let keywords = &["mint", "burn", "issue", "redeem"];
+        for name in ["mint", "mint_to", "burn_from", "batch_mint", "admin_mint", "issue_tokens"] {
+            assert!(
+                name_has_keyword_segment(name, keywords),
+                "expected `{name}` to match"
+            );
+        }
+        for name in ["administer", "mintage", "get_minted_total", "minter_count", "burning"] {
+            assert!(
+                !name_has_keyword_segment(name, keywords),
+                "expected `{name}` not to match"
+            );
+        }
+    }
+
+    #[test]
+    fn token_client_sink_detection() -> Result<(), syn::Error> {
+        let expr: Expr = syn::parse_str("token::Client::new(&env, &t).transfer(&from, &to, &amt)")?;
+        let Expr::MethodCall(call) = &expr else {
+            panic!("expected a method call");
+        };
+        assert!(is_token_funds_call(call));
+        assert!(is_token_mint_sink_call(call));
+
+        let expr: Expr =
+            syn::parse_str("token::StellarAssetClient::new(&env, &sac).mint(&to, &amount)")?;
+        let Expr::MethodCall(call) = &expr else {
+            panic!("expected a method call");
+        };
+        assert!(is_token_mint_sink_call(call));
+
+        let expr: Expr = syn::parse_str("c.set_admin(&admin)")?;
+        let Expr::MethodCall(call) = &expr else {
+            panic!("expected a method call");
+        };
+        assert!(!is_token_mint_sink_call(call), "bare `c` is not a token client");
+        Ok(())
+    }
+
+    #[test]
+    fn current_contract_address_detection() -> Result<(), syn::Error> {
+        let expr: Expr = syn::parse_str("c.transfer(&env.current_contract_address(), &to, &bal)")?;
+        let Expr::MethodCall(call) = &expr else {
+            panic!("expected a method call");
+        };
+        assert!(token_call_uses_contract_address(call));
+
+        let expr: Expr = syn::parse_str("c.transfer(&from, &to, &bal)")?;
+        let Expr::MethodCall(call) = &expr else {
+            panic!("expected a method call");
+        };
+        assert!(!token_call_uses_contract_address(call));
+        Ok(())
+    }
 }
 
 /// Does the receiver chain of `expr` contain a call to `.<method>()`? Walks back through
@@ -327,6 +384,161 @@ pub(crate) fn is_invoke_contract_method_name(name: &str) -> bool {
         "invoke_contract" | "invoke_contract_check" | "try_invoke_contract"
     )
 }
+
+/// Does `name` contain any of `keywords` as a whole snake_case segment?
+///
+/// Splits on `_` (and on camelCase boundaries, so `mintTo` also matches) and
+/// returns `true` when a segment equals one of the keywords exactly. This lets
+/// `mint_to`, `burn_from`, `batch_mint` and `admin_mint` match `mint`/`burn`
+/// while `administer`, `mintage`, `get_minted_total` and `minter_count` do not.
+pub(crate) fn name_has_keyword_segment(name: &str, keywords: &[&str]) -> bool {
+    for segment in snake_case_segments(name) {
+        if keywords.iter().any(|k| segment.eq_ignore_ascii_case(k)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Split an identifier into its snake_case / camelCase segments, lowercased.
+fn snake_case_segments(name: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    for part in name.split('_') {
+        if part.is_empty() {
+            continue;
+        }
+        let mut current = String::new();
+        let mut prev_lower = false;
+        for ch in part.chars() {
+            if ch.is_uppercase() && prev_lower && !current.is_empty() {
+                segments.push(current.to_lowercase());
+                current = String::new();
+            }
+            prev_lower = ch.is_lowercase() || ch.is_ascii_digit();
+            current.push(ch);
+        }
+        if !current.is_empty() {
+            segments.push(current.to_lowercase());
+        }
+    }
+    segments
+}
+
+/// Token-client methods that move contract-held funds or mint/burn supply.
+const TOKEN_FUNDS_METHODS: &[&str] = &["transfer", "transfer_from", "burn", "mint", "clawback"];
+
+/// Token-client methods that additionally change token administration.
+const TOKEN_ADMIN_METHODS: &[&str] = &["set_admin", "set_authorized"];
+
+/// Does the receiver chain of `expr` look like a token client — i.e. does it
+/// contain a `Client` / `StellarAssetClient` constructor or a `token` path?
+///
+/// Recognizes `token::Client::new(&env, &t)`, `token::StellarAssetClient::new(...)`,
+/// `soroban_sdk::token::Client::new(...)`, and any `*Client::new(...)` constructor.
+pub(crate) fn receiver_chain_is_token_client(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call(call) => {
+            // `token::Client::new(&env, &t)` — a path call whose last segment is `new`
+            // and whose preceding segment names a client type.
+            if let Expr::Path(path) = &*call.func {
+                let segments: Vec<String> = path
+                    .path
+                    .segments
+                    .iter()
+                    .map(|s| s.ident.to_string())
+                    .collect();
+                if segments.iter().any(|s| s == "token") {
+                    return true;
+                }
+                if segments
+                    .iter()
+                    .any(|s| s.ends_with("Client") || s == "Client")
+                {
+                    return true;
+                }
+            }
+            call.args.iter().any(receiver_chain_is_token_client)
+        }
+        Expr::MethodCall(m) => {
+            if m.method == "new" && receiver_chain_is_token_client(&m.receiver) {
+                return true;
+            }
+            receiver_chain_is_token_client(&m.receiver)
+        }
+        Expr::Field(f) => receiver_chain_is_token_client(&f.base),
+        Expr::Path(path) => path
+            .path
+            .segments
+            .iter()
+            .any(|s| s.ident == "token" || s.ident.to_string().ends_with("Client")),
+        _ => false,
+    }
+}
+
+/// Is this method call a token-client funds movement (`transfer`, `transfer_from`,
+/// `burn`, `mint`, `clawback`) on a token client receiver?
+pub(crate) fn is_token_funds_call(m: &syn::ExprMethodCall) -> bool {
+    let name = m.method.to_string();
+    if !TOKEN_FUNDS_METHODS.contains(&name.as_str()) {
+        return false;
+    }
+    receiver_chain_is_token_client(&m.receiver)
+}
+
+/// Is this method call a token-client administrative mutation (`set_admin`,
+/// `set_authorized`) on a token client receiver?
+pub(crate) fn is_token_admin_call(m: &syn::ExprMethodCall) -> bool {
+    let name = m.method.to_string();
+    if !TOKEN_ADMIN_METHODS.contains(&name.as_str()) {
+        return false;
+    }
+    receiver_chain_is_token_client(&m.receiver)
+}
+
+/// Is this method call a mint-class sink: a token-client `mint` / `burn` /
+/// `clawback` / `set_admin` / `set_authorized` call?
+pub(crate) fn is_token_mint_sink_call(m: &syn::ExprMethodCall) -> bool {
+    is_token_funds_call(m) || is_token_admin_call(m)
+}
+
+/// Does `expr` (or any sub-expression) call `env.current_contract_address()`?
+pub(crate) fn expr_contains_current_contract_address(expr: &Expr) -> bool {
+    match expr {
+        Expr::MethodCall(m) => {
+            if m.method == "current_contract_address" {
+                return true;
+            }
+            expr_contains_current_contract_address(&m.receiver)
+                || m.args.iter().any(expr_contains_current_contract_address)
+        }
+        Expr::Call(call) => {
+            call.args.iter().any(expr_contains_current_contract_address)
+                || match &*call.func {
+                    Expr::Path(p) => p
+                        .path
+                        .segments
+                        .iter()
+                        .any(|s| s.ident == "current_contract_address"),
+                    _ => false,
+                }
+        }
+        Expr::Field(f) => expr_contains_current_contract_address(&f.base),
+        Expr::Reference(r) => expr_contains_current_contract_address(&r.expr),
+        Expr::Paren(p) => expr_contains_current_contract_address(&p.expr),
+        Expr::Unary(u) => expr_contains_current_contract_address(&u.expr),
+        Expr::Try(t) => expr_contains_current_contract_address(&t.expr),
+        Expr::Await(a) => expr_contains_current_contract_address(&a.base),
+        _ => false,
+    }
+}
+
+/// Does this token-client funds call move funds *out of* the contract, i.e. is
+/// `env.current_contract_address()` one of its arguments (the source of a
+/// `transfer`/`transfer_from`/`burn`/`clawback`)?
+pub(crate) fn token_call_uses_contract_address(m: &syn::ExprMethodCall) -> bool {
+    m.args.iter().any(expr_contains_current_contract_address)
+}
+=======
 
 /// Returns the name of the first parameter whose type is `Env` (or `soroban_sdk::Env`).
 pub fn env_param_name(sig: &Signature) -> Option<String> {

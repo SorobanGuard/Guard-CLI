@@ -82,3 +82,53 @@ fn scan_files_ignores_non_rust_paths_and_honors_excludes() {
 
     assert_eq!(scanned, 1);
 }
+
+/// Build a file whose invalid UTF-8 byte sits on the given 1-based line.
+fn write_invalid_utf8(root: &Path, rel: &str, bad_line: usize) -> PathBuf {
+    let path = root.join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut bytes = Vec::new();
+    for line in 1..=bad_line {
+        if line == bad_line {
+            bytes.extend_from_slice(b"// bad \xFF byte\n");
+        } else {
+            bytes.extend_from_slice(b"// filler line\n");
+        }
+    }
+    bytes.extend_from_slice(VULNERABLE.as_bytes());
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+#[test]
+fn scan_files_handles_invalid_utf8_identically_regardless_of_position() {
+    let root = temp_root("invalid-utf8-files");
+    let early = write_invalid_utf8(&root, "src/early.rs", 1);
+    let late = write_invalid_utf8(&root, "src/late.rs", 50);
+    let good = write(&root, "src/good.rs", VULNERABLE);
+
+    let (findings, scanned, skipped, panics) =
+        scan_files(&[early, late, good], &root, &[], &[]).unwrap();
+    fs::remove_dir_all(&root).unwrap();
+
+    assert_eq!(scanned, 1, "only the valid sibling should be scanned");
+    assert_eq!(skipped, 2, "both invalid-UTF-8 files must be skipped");
+    assert!(panics.is_empty());
+    assert!(findings.iter().all(|f| f.file_path == "src/good.rs"));
+}
+
+#[test]
+fn scan_directory_handles_invalid_utf8_identically_regardless_of_position() {
+    let root = temp_root("invalid-utf8-dir");
+    write_invalid_utf8(&root, "src/early.rs", 1);
+    write_invalid_utf8(&root, "src/late.rs", 50);
+    write(&root, "src/good.rs", VULNERABLE);
+
+    let (findings, scanned, skipped, panics) = scan_directory(&root, &[], &[]).unwrap();
+    fs::remove_dir_all(&root).unwrap();
+
+    assert_eq!(scanned, 1, "only the valid sibling should be scanned");
+    assert_eq!(skipped, 2, "both invalid-UTF-8 files must be skipped");
+    assert!(panics.is_empty());
+    assert!(findings.iter().all(|f| f.file_path == "src/good.rs"));
+}
