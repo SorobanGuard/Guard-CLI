@@ -317,6 +317,75 @@ pub(crate) fn receiver_chain_contains_persistent(expr: &Expr) -> bool {
     receiver_chain_contains(expr, "persistent")
 }
 
+/// Does this block unconditionally diverge (i.e. never fall through to the
+/// code after it)? Recognizes `panic!`, `panic_with_error!`, `unreachable!`,
+/// `todo!`, `unimplemented!`, `return`, `break`, `continue`, and `assert!` /
+/// `require!` / `assert_eq!` / `assert_ne!` (which panic on failure), as well
+/// as a trailing expression that is itself a diverging call or macro.
+///
+/// Shared by the guard-aware checks (`unprotected-admin`, `unchecked-arithmetic`)
+/// so they agree on what counts as a dominating guard.
+pub(crate) fn block_diverges(block: &syn::Block) -> bool {
+    block.stmts.iter().any(stmt_diverges)
+}
+
+fn stmt_diverges(stmt: &syn::Stmt) -> bool {
+    match stmt {
+        syn::Stmt::Expr(expr, _) => expr_diverges(expr),
+        syn::Stmt::Macro(m) => macro_diverges(&m.mac),
+        syn::Stmt::Local(local) => local
+            .init
+            .as_ref()
+            .is_some_and(|init| expr_diverges(&init.expr)),
+        syn::Stmt::Item(_) => false,
+    }
+}
+
+fn expr_diverges(expr: &Expr) -> bool {
+    match expr {
+        Expr::Macro(m) => macro_diverges(&m.mac),
+        Expr::Return(_) | Expr::Break(_) | Expr::Continue(_) => true,
+        Expr::Call(call) => match &*call.func {
+            Expr::Path(p) => p
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "panic" || s.ident == "unreachable"),
+            _ => false,
+        },
+        Expr::MethodCall(m) => m.method == "unwrap" || m.method == "expect",
+        Expr::Block(b) => block_diverges(&b.block),
+        Expr::If(if_expr) => {
+            if_expr.else_branch.as_ref().is_some_and(|(_, else_expr)| {
+                block_diverges(&if_expr.then_branch) && expr_diverges(else_expr)
+            })
+        }
+        Expr::Paren(p) => expr_diverges(&p.expr),
+        Expr::Group(g) => expr_diverges(&g.expr),
+        _ => false,
+    }
+}
+
+fn macro_diverges(mac: &syn::Macro) -> bool {
+    let Some(ident) = mac.path.segments.last().map(|s| s.ident.to_string()) else {
+        return false;
+    };
+    matches!(
+        ident.as_str(),
+        "panic"
+            | "panic_with_error"
+            | "unreachable"
+            | "todo"
+            | "unimplemented"
+            | "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "require"
+            | "require_eq"
+            | "require_ne"
+    )
+}
+
 /// Is `name` one of the Soroban SDK cross-contract call entry points —
 /// `invoke_contract`, `invoke_contract_check`, or the fallible `try_invoke_contract`?
 /// Shared by the checks that need to recognise a cross-contract call regardless of

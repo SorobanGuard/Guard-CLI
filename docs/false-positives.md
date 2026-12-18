@@ -146,6 +146,29 @@ Multiple checks can be disabled:
 --disable-check missing-event-emission --disable-check unchecked-arithmetic
 ```
 
+### Default exclusions: tests, benches, examples and `build.rs`
+
+By default, `scan` skips files that are not part of the contract's WASM. When scanning a crate
+root, the following paths (relative to the crate root) are excluded automatically:
+
+- `tests/` — integration tests
+- `benches/` — benchmarks
+- `examples/` — example binaries
+- `build.rs` — the build script at the crate root
+
+Only paths relative to the crate root are matched, so a parent directory named `tests` (for
+example `../tests/my-contract/src/lib.rs`) does not cause your contract sources to be skipped.
+
+These files often contain hardcoded addresses, panics, or other patterns that trigger findings
+even though they are never deployed to the ledger. To scan them anyway, pass `--include-tests`:
+
+```bash
+cargo run -p soroban-guard-cli -- scan ./my-contract --include-tests
+```
+
+When running with `--verbose`, the number of files skipped by these default exclusions is
+reported as `files_skipped`.
+
 ### Exclude files or directories
 
 Use `--exclude` to skip a path pattern entirely:
