@@ -457,20 +457,28 @@ Cross-contract calls may fail. Discarding the return value silently swallows err
 
 ---
 
-## `missing-balance-check` (High)
+## `missing-balance-check` (High / Low)
 
 **What it detects**
 
 Inside `#[contractimpl]` methods, any call to `transfer` or `transfer_from` where the same function body contains no call to `balance()` or `authorized()`.
 
+**Severity rubric**
+
+| Situation | Severity |
+|---|---|
+| The source address is authenticated in the same function (e.g. `user.require_auth()` before `c.transfer(&user, …)`) and no state is written before the transfer | **Low** |
+| The contract writes state derived from the unchecked amount *before* the transfer (state updated first, transfer afterwards, relying on trap atomicity) | **High** |
+
 **Why it matters**
 
-Attempting a transfer without verifying the sender has sufficient funds can cause a runtime panic, disrupting multi-step atomic operations.
+A SEP-41 `transfer` already traps the whole transaction when the sender's balance is too small, so a missing `balance()` check in front of an authenticated transfer protects nothing the token does not already enforce — the finding is downgraded to Low to avoid noise on ordinary vault `deposit` / `withdraw` entrypoints. The dangerous case is when the contract records state derived from the assumed balance *before* the transfer can fail: if the transfer traps, the transaction aborts, but any logic that assumes the balance was sufficient (or that is reordered/refactored later) is a latent accounting bug. That ordering keeps the finding at High.
 
 **Limitations**
 
 - Purely syntactic: the `balance()` call may be on a different token client or unrelated receiver.
 - Does not verify that the balance check precedes the transfer in control flow.
+- The authenticated-transfer downgrade only looks for a `require_auth` / `require_auth_for_args` call in the same function body; auth enforced in a helper is not seen.
 
 **Fixture:** `test-contracts/balance-vulnerable/`, `test-contracts/balance-safe/`
 
@@ -559,20 +567,23 @@ Division by zero panics in Soroban, aborting the transaction and potentially lea
 
 **What it detects**
 
-Inside `#[contractimpl]` methods: explicit `panic!()` and `unreachable!()` macro invocations, and `.unwrap()` / `.expect(...)` method calls.
+Inside `#[contractimpl]` methods: explicit `panic!()`, `unreachable!()`, `todo!()` and `unimplemented!()` macro invocations, `.unwrap()` / `.expect(...)` method calls, and **index expressions** (`Expr::Index`, e.g. `arr[i]`, `slice[i]`, `vec[i]`) whose index is not a literal that is statically in range.
 
 **Why it matters**
 
 Panics abort the transaction with an unhelpful, generic error and can leave the contract in a partially-updated state if some storage writes already happened earlier in the call. Prefer `Result`-returning methods with typed errors, or `env.panic_with_error` for explicit, well-defined aborts.
 
+Array / slice / `Vec` indexing is the most common accidental panic in contract code: `v[i]` with an attacker-influenced `i` traps on out-of-bounds. Use `soroban_sdk::Vec::get(i)` (which returns `Option`) and handle the `None` case instead of indexing directly. A literal index that is statically in range (e.g. `arr[0]` on a 3-element array literal) is not reported.
+
 **Relationship to `uninitialized-storage-read`**
 
-`.unwrap()`/`.expect(...)` chained directly onto a storage `.get(...)`/`.get_unchecked(...)` call (e.g. `env.storage().persistent().get(&K).unwrap()`) is **not** flagged here — that exact pattern is reported once, as the more specific and more severe [`uninitialized-storage-read`](#uninitialized-storage-read-high) finding, instead of being double-reported by both checks.
+`.unwrap()`/`.expect(...)` chained directly onto a storage `.get(...)`/`.get_unchecked(...)` call (e.g. `env.storage().persistent().get(&K).unwrap()`) is **not** flagged here — that exact pattern is reported once, as the more specific [`uninitialized-storage-read`](#uninitialized-storage-read-low--high) finding, instead of being double-reported by both checks.
 
 **Limitations**
 
 - Does not track `unwrap`/`expect` through re-exports or type aliases — only the literal method name is matched.
 - Flags every occurrence regardless of whether the `Option`/`Result` being unwrapped is realistically `None`/`Err` (e.g. immediately after a guarded check).
+- Index detection is syntactic: only literal indices are checked against a statically known length (array literals); any non-literal index is flagged regardless of whether it is provably in range.
 
 **Fixture:** `test-contracts/panic-vulnerable/`, `test-contracts/panic-safe/`
 
@@ -702,15 +713,24 @@ impl Contract {
 
 ---
 
-## `uninitialized-storage-read` (High)
+## `uninitialized-storage-read` (Low / High)
 
 **What it detects**
 
 In `#[contractimpl]` methods: a storage read (`.storage().<tier>().get(...)` or `.get_unchecked(...)`) with `.unwrap()` or `.expect(...)` chained directly onto it, with no prior `has()` guard.
 
+**Severity rubric**
+
+| Pattern | Severity |
+|---|---|
+| Trapping read: `.get(..).unwrap()` / `.get(..).expect(..)` | **Low** (or Info) |
+| Silent default: `.get(..).unwrap_or(0)` / `.unwrap_or_default()` whose value feeds arithmetic, auth decisions, or token transfers | **High** |
+
 **Why it matters**
 
-Reading uninitialized storage in Soroban returns `None`; calling `.unwrap()` or `.expect(...)` on it panics and aborts the contract invocation. This is a high-severity failure mode because it can brick a contract for legitimate callers or be triggered intentionally by an attacker to cause a denial of service.
+Reading uninitialized storage in Soroban returns `None`. Calling `.unwrap()` or `.expect(...)` on it traps and aborts the transaction — no state changes are committed, so this is fail-safe rather than a vulnerability; it is reported at Low (or Info) and is merged into the guidance already given by [`panic-in-contract`](#panic-in-contract-medium).
+
+The dangerous variant is the *silent* one: `.unwrap_or(0)` / `.unwrap_or_default()` on a balance or configuration key proceeds with a made-up value. When that value feeds arithmetic, an authorization decision, or a token transfer, the contract can act on fabricated state — that case stays **High**.
 
 **Relationship to `panic-in-contract`**
 
@@ -720,6 +740,7 @@ This check owns the `storage.get(...).unwrap()`/`.expect(...)` pattern exclusive
 
 - Only flags `.unwrap()`/`.expect(...)` chained directly onto the `.get(...)` call; a read stored in an intermediate variable before unwrapping is not tracked.
 - Does not check whether a preceding `has()` guard exists earlier in the function body.
+- The High/Low split for silent defaults is heuristic (based on the surrounding expression), not a full dataflow analysis.
 
 **Fixture:** tests in `crates/checks/src/uninitialized_storage_read.rs`
 

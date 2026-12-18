@@ -1,9 +1,15 @@
 //! Detects reads from persistent/instance storage where the return value is
-//! unwrapped with `unwrap()` or `expect()` without a prior `has()` guard.
+//! recovered without a prior `has()` guard.
 //!
-//! Reading uninitialized storage in Soroban returns `None`; calling `.unwrap()`
-//! on it panics and aborts the contract invocation, which can brick a contract
-//! or be exploited by an attacker who triggers the panic intentionally.
+//! Reading uninitialized storage in Soroban returns `None`. The severity of the
+//! finding depends on the failure mode:
+//!
+//! * Trapping recovery (`.unwrap()` / `.expect(…)`) aborts the invocation and
+//!   leaves state untouched — fail-safe, so it is reported as `Low` and merged
+//!   into the guidance already given by `panic-in-contract`.
+//! * Silent recovery (`.unwrap_or(0)`, `.unwrap_or_default()`,
+//!   `.unwrap_or_else(…)`) proceeds with a made-up value. When that value feeds
+//!   arithmetic, an auth check or a token transfer it is reported as `High`.
 
 use crate::util::{contractimpl_functions_excluding_test, receiver_chain_contains_storage};
 use crate::{Check, Finding, Severity};
@@ -222,6 +228,84 @@ impl<'ast> Visit<'ast> for DivergesVisitor {
     }
 }
 
+/// The recovery strategy applied to a storage `get()` result.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Recovery {
+    /// `.unwrap()` / `.expect(…)` — traps and aborts the invocation.
+    Trapping,
+    /// `.unwrap_or(…)` / `.unwrap_or_default()` / `.unwrap_or_else(…)` — silently
+    /// substitutes a default value.
+    SilentDefault,
+}
+
+/// Returns the recovery strategy of a method call, if it is one.
+fn recovery_of(method: &str) -> Option<Recovery> {
+    match method {
+        "unwrap" | "expect" => Some(Recovery::Trapping),
+        "unwrap_or" | "unwrap_or_default" | "unwrap_or_else" => Some(Recovery::SilentDefault),
+        _ => None,
+    }
+}
+
+/// Returns true when the expression flows into arithmetic, an auth check or a
+/// token transfer — i.e. a made-up default value would be security relevant.
+fn flows_into_sensitive_sink(expr: &Expr) -> bool {
+    let mut v = SensitiveSinkVisitor { found: false };
+    v.visit_expr(expr);
+    v.found
+}
+
+struct SensitiveSinkVisitor {
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for SensitiveSinkVisitor {
+    fn visit_expr_binary(&mut self, i: &'ast syn::ExprBinary) {
+        use syn::BinOp::*;
+        if matches!(
+            i.op,
+            Add(_) | Sub(_) | Mul(_) | Div(_) | Rem(_) | AddAssign(_) | SubAssign(_)
+                | MulAssign(_) | DivAssign(_) | RemAssign(_)
+        ) {
+            self.found = true;
+            return;
+        }
+        visit::visit_expr_binary(self, i);
+    }
+
+    fn visit_expr_method_call(&mut self, i: &'ast ExprMethodCall) {
+        let method = i.method.to_string();
+        let lower = method.to_ascii_lowercase();
+        if lower.contains("transfer")
+            || lower.contains("mint")
+            || lower.contains("burn")
+            || lower.contains("require_auth")
+            || lower.contains("auth")
+        {
+            self.found = true;
+            return;
+        }
+        visit::visit_expr_method_call(self, i);
+    }
+
+    fn visit_expr_call(&mut self, i: &'ast syn::ExprCall) {
+        if let Expr::Path(p) = &*i.func {
+            if let Some(seg) = p.path.segments.last() {
+                let name = seg.ident.to_string().to_ascii_lowercase();
+                if name.contains("require_auth")
+                    || name.contains("transfer")
+                    || name.contains("mint")
+                    || name.contains("burn")
+                {
+                    self.found = true;
+                    return;
+                }
+            }
+        }
+        visit::visit_expr_call(self, i);
+    }
+}
+
 struct StorageReadVisitor<'a> {
     fn_name: String,
     block: &'a syn::Block,
@@ -231,31 +315,66 @@ struct StorageReadVisitor<'a> {
 impl Visit<'_> for StorageReadVisitor<'_> {
     fn visit_expr_method_call(&mut self, i: &ExprMethodCall) {
         let method = i.method.to_string();
-        // Flag `.unwrap()` or `.expect(…)` chained directly onto a storage `.get(…)` call.
-        if method == "unwrap" || method == "expect" {
+        // Flag `.unwrap()` / `.expect(…)` / `.unwrap_or*(…)` chained directly
+        // onto a storage `.get(…)` call.
+        if let Some(recovery) = recovery_of(&method) {
             if let Some(key_text) = is_storage_get(&i.receiver) {
                 let read_line = i.span().start().line;
                 if !block_has_storage_has_guard(self.block, &key_text, read_line) {
+                    let (severity, description, anchor, suggestion) = match recovery {
+                        Recovery::Trapping => (
+                            Severity::Low,
+                            format!(
+                                "`{}` reads from storage with `.get()` and immediately calls `.{method}()`. \
+                                 If the key has never been written the contract panics and the invocation \
+                                 aborts with no state change — fail-safe, but see `panic-in-contract` for \
+                                 the availability impact of reachable panics.",
+                                self.fn_name,
+                            ),
+                            "uninitialized-storage-read-low",
+                            "Guard with `env.storage().<tier>().has(&key)` before reading, or use \
+                             `.unwrap_or_default()` / `.unwrap_or(fallback)` when a default is safe. \
+                             Trapping panics are covered by `panic-in-contract`."
+                                .to_string(),
+                        ),
+                        Recovery::SilentDefault => {
+                            let sensitive = flows_into_sensitive_sink(&i.receiver);
+                            let severity = if sensitive {
+                                Severity::High
+                            } else {
+                                Severity::Medium
+                            };
+                            (
+                                severity,
+                                format!(
+                                    "`{}` reads from storage with `.get()` and silently substitutes a \
+                                     default via `.{method}()`. If the key has never been written the \
+                                     contract proceeds with a made-up value{}.",
+                                    self.fn_name,
+                                    if sensitive {
+                                        " that feeds arithmetic, auth or a token transfer"
+                                    } else {
+                                        ""
+                                    },
+                                ),
+                                "uninitialized-storage-read-high",
+                                "Guard with `env.storage().<tier>().has(&key)` before reading, or \
+                                 ensure the key is always initialized (e.g. in the constructor)."
+                                    .to_string(),
+                            )
+                        }
+                    };
                     self.out.push(Finding {
                         check_name: CHECK_NAME.to_string(),
-                        severity: Severity::High,
+                        severity,
                         file_path: String::new(),
                         line: read_line,
                         function_name: self.fn_name.clone(),
-                        description: format!(
-                            "`{}` reads from storage with `.get()` and immediately calls `.{method}()`. \
-                             If the key has never been written the contract will panic on uninitialized storage.",
-                            self.fn_name,
-                        ),
-                        rule_url: Some(
-                            "https://github.com/SorobanGuard/Guard-CLI/blob/main/docs/checks.md#uninitialized-storage-read-high"
-                                .to_string(),
-                        ),
-                        suggestion: Some(
-                            "Use `.unwrap_or_default()`, `.unwrap_or(fallback)`, or guard with \
-                             `env.storage().<tier>().has(&key)` before reading."
-                                .to_string(),
-                        ),
+                        description,
+                        rule_url: Some(format!(
+                            "https://github.com/SorobanGuard/Guard-CLI/blob/main/docs/checks.md#{anchor}"
+                        )),
+                        suggestion: Some(suggestion),
                     });
                 }
             }
@@ -287,7 +406,7 @@ impl C {
         )?;
         let hits = UninitializedStorageReadCheck.run(&file, "");
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].severity, Severity::High);
+        assert_eq!(hits[0].severity, Severity::Low);
         assert_eq!(hits[0].check_name, CHECK_NAME);
         Ok(())
     }
@@ -309,12 +428,33 @@ impl C {
         )?;
         let hits = UninitializedStorageReadCheck.run(&file, "");
         assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].severity, Severity::Low);
+        Ok(())
+    }
+
+    #[test]
+    fn flags_unwrap_or_default_in_arithmetic_as_high() -> Result<(), syn::Error> {
+        let file = parse_file(
+            r#"
+use soroban_sdk::{contractimpl, symbol_short, Env};
+pub struct C;
+const K: soroban_sdk::Symbol = symbol_short!("k");
+#[contractimpl]
+impl C {
+    pub fn get_val(env: Env) -> u32 {
+        env.storage().persistent().get(&K).unwrap_or_default() + 1
+    }
+}
+"#,
+        )?;
+        let hits = UninitializedStorageReadCheck.run(&file, "");
+        assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].severity, Severity::High);
         Ok(())
     }
 
     #[test]
-    fn ignores_unwrap_or_default() -> Result<(), syn::Error> {
+    fn flags_unwrap_or_in_arithmetic_as_high() -> Result<(), syn::Error> {
         let file = parse_file(
             r#"
 use soroban_sdk::{contractimpl, symbol_short, Env};
@@ -323,18 +463,19 @@ const K: soroban_sdk::Symbol = symbol_short!("k");
 #[contractimpl]
 impl C {
     pub fn get_val(env: Env) -> u32 {
-        env.storage().persistent().get(&K).unwrap_or_default()
+        env.storage().temporary().get(&K).unwrap_or(0) + 1
     }
 }
 "#,
         )?;
         let hits = UninitializedStorageReadCheck.run(&file, "");
-        assert!(hits.is_empty());
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].severity, Severity::High);
         Ok(())
     }
 
     #[test]
-    fn ignores_unwrap_or() -> Result<(), syn::Error> {
+    fn flags_unwrap_or_default_in_token_transfer_as_high() -> Result<(), syn::Error> {
         let file = parse_file(
             r#"
 use soroban_sdk::{contractimpl, symbol_short, Env};
@@ -342,14 +483,16 @@ pub struct C;
 const K: soroban_sdk::Symbol = symbol_short!("k");
 #[contractimpl]
 impl C {
-    pub fn get_val(env: Env) -> u32 {
-        env.storage().temporary().get(&K).unwrap_or(0)
+    pub fn get_val(env: Env) {
+        let amount = env.storage().persistent().get(&K).unwrap_or_default();
+        token.transfer(&env.current_contract_address(), &to, &amount);
     }
 }
 "#,
         )?;
         let hits = UninitializedStorageReadCheck.run(&file, "");
-        assert!(hits.is_empty());
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].severity, Severity::High);
         Ok(())
     }
 
@@ -407,6 +550,7 @@ impl C {
             1,
             "wrong-key has() guard must not suppress the finding"
         );
+        assert_eq!(hits[0].severity, Severity::Low);
         Ok(())
     }
 
@@ -435,6 +579,7 @@ impl C {
             1,
             "has() guard after the read must not suppress the finding"
         );
+        assert_eq!(hits[0].severity, Severity::Low);
         Ok(())
     }
 }

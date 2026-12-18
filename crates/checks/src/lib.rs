@@ -71,6 +71,236 @@ pub use unprotected_contract_deployment::UnprotectedContractDeploymentCheck;
 pub use unprotected_token_mint::UnprotectedTokenMintCheck;
 pub use unprotected_upgrade::UnprotectedUpgradeCheck;
 
+/// Static metadata for a built-in check, used by `describe_check`, the CLI
+/// listing and SARIF output.
+#[derive(Clone, Copy, Debug)]
+pub struct CheckMetadata {
+    pub name: &'static str,
+    /// Default severity reported by the check. Individual findings may be
+    /// downgraded (e.g. `uninitialized-storage-read` trapping reads) but never
+    /// upgraded above this value.
+    pub default_severity: Severity,
+    pub description: &'static str,
+}
+
+/// Metadata for every built-in check, in registry order.
+pub const CHECK_METADATA: &[CheckMetadata] = &[
+    CheckMetadata {
+        name: "missing-require-auth",
+        default_severity: Severity::High,
+        description: "State-changing function does not call require_auth() on the caller.",
+    },
+    CheckMetadata {
+        name: "auth-after-storage-write",
+        default_severity: Severity::High,
+        description: "Storage is written before require_auth() is checked.",
+    },
+    CheckMetadata {
+        name: "unchecked-arithmetic",
+        default_severity: Severity::Medium,
+        description: "Arithmetic on untrusted values without overflow checks.",
+    },
+    CheckMetadata {
+        name: "unprotected-admin",
+        default_severity: Severity::High,
+        description: "Admin-only function is missing an authorization check.",
+    },
+    CheckMetadata {
+        name: "unsafe-storage-patterns",
+        default_severity: Severity::Medium,
+        description: "Unsafe storage access patterns (e.g. unbounded keys or missing TTL).",
+    },
+    CheckMetadata {
+        name: "missing-ttl-extension",
+        default_severity: Severity::Medium,
+        description: "Persistent storage entries are written without extending their TTL.",
+    },
+    CheckMetadata {
+        name: "forbidden-std-imports",
+        default_severity: Severity::High,
+        description: "Contract imports std types that are unavailable in the Soroban runtime.",
+    },
+    CheckMetadata {
+        name: "hardcoded-address",
+        default_severity: Severity::Medium,
+        description: "Hardcoded account or contract address in contract code.",
+    },
+    CheckMetadata {
+        name: "unsafe-cross-contract-input",
+        default_severity: Severity::Medium,
+        description: "Cross-contract call arguments are not validated.",
+    },
+    CheckMetadata {
+        name: "missing-contract-annotation",
+        default_severity: Severity::Low,
+        description: "Contract entry point is missing the #[contractimpl] annotation.",
+    },
+    CheckMetadata {
+        name: "delegate-call-risk",
+        default_severity: Severity::Medium,
+        description: "Delegate call to an untrusted or unvalidated target.",
+    },
+    CheckMetadata {
+        name: "integer-division-truncation",
+        default_severity: Severity::Low,
+        description: "Integer division truncates the result without rounding handling.",
+    },
+    CheckMetadata {
+        name: "missing-event-emission",
+        default_severity: Severity::Low,
+        description: "State-changing function does not emit an event.",
+    },
+    CheckMetadata {
+        name: "symbol-key-collision",
+        default_severity: Severity::Medium,
+        description: "Storage keys may collide between different data types.",
+    },
+    CheckMetadata {
+        name: "self-transfer",
+        default_severity: Severity::Low,
+        description: "Token transfer where sender and recipient are the same address.",
+    },
+    CheckMetadata {
+        name: "missing-zero-address",
+        default_severity: Severity::Medium,
+        description: "Address argument is not checked against the zero address.",
+    },
+    CheckMetadata {
+        name: "mutable-global-state",
+        default_severity: Severity::Medium,
+        description: "Mutable static/global state used in contract code.",
+    },
+    CheckMetadata {
+        name: "reinitialization-risk",
+        default_severity: Severity::High,
+        description: "Initializer can be called more than once.",
+    },
+    CheckMetadata {
+        name: "unchecked-invoke-return",
+        default_severity: Severity::Medium,
+        description: "Return value of a cross-contract invocation is ignored.",
+    },
+    CheckMetadata {
+        name: "missing-balance-check",
+        default_severity: Severity::Medium,
+        description: "Token transfer without a preceding balance check. Downgraded to Low when the \
+                      source address is authenticated in the same function, because a SEP-41 \
+                      transfer traps atomically on insufficient balance; High only when state \
+                      derived from the unchecked amount is written before the transfer.",
+    },
+    CheckMetadata {
+        name: "unbounded-vec-growth",
+        default_severity: Severity::Medium,
+        description: "Vec is appended to without a length bound.",
+    },
+    CheckMetadata {
+        name: "unsafe-randomness",
+        default_severity: Severity::High,
+        description: "Randomness derived from ledger data that validators can influence.",
+    },
+    CheckMetadata {
+        name: "unchecked-divisor",
+        default_severity: Severity::Medium,
+        description: "Division by a value that may be zero.",
+    },
+    CheckMetadata {
+        name: "panic-in-contract",
+        default_severity: Severity::Medium,
+        description: "Contract code can panic via panic!/unreachable!/todo!/unimplemented!, \
+                      unwrap()/expect(), or array/slice/Vec indexing (arr[i]). Use \
+                      soroban_sdk::Vec::get(i) (returns Option) instead of indexing.",
+    },
+    CheckMetadata {
+        name: "unprotected-upgrade",
+        default_severity: Severity::High,
+        description: "Contract upgrade is not protected by an authorization check.",
+    },
+    CheckMetadata {
+        name: "unprotected-token-mint",
+        default_severity: Severity::High,
+        description: "Token mint function is not protected by an authorization check.",
+    },
+    CheckMetadata {
+        name: "unprotected-contract-deployment",
+        default_severity: Severity::High,
+        description: "Contract deployment is not protected by an authorization check.",
+    },
+    CheckMetadata {
+        name: "unchecked-token-amount",
+        default_severity: Severity::Medium,
+        description: "Token amount is not validated (e.g. negative or zero).",
+    },
+    CheckMetadata {
+        name: "large-loop",
+        default_severity: Severity::Medium,
+        description: "Loop over an unbounded collection can exceed resource limits.",
+    },
+    CheckMetadata {
+        name: "missing-nonce",
+        default_severity: Severity::Medium,
+        description: "Signature-based operation does not use a nonce.",
+    },
+    CheckMetadata {
+        name: "uninitialized-storage-read",
+        default_severity: Severity::High,
+        description: "Storage read may observe an uninitialized key. Silent defaults \
+                      (unwrap_or/unwrap_or_default) feeding arithmetic, auth or token transfers \
+                      are High; trapping unwrap()/expect() reads are Low because the transaction \
+                      aborts fail-safe (see panic-in-contract).",
+    },
+    CheckMetadata {
+        name: "reentrancy-risk",
+        default_severity: Severity::High,
+        description: "External call is made before state is updated (reentrancy).",
+    },
+    CheckMetadata {
+        name: "missing-event-for-admin-change",
+        default_severity: Severity::Low,
+        description: "Admin change does not emit an event.",
+    },
+    CheckMetadata {
+        name: "missing-input-length-bound",
+        default_severity: Severity::Medium,
+        description: "Input collection is not length-bounded.",
+    },
+];
+
+/// Look up the metadata for a check by name.
+pub fn check_metadata(name: &str) -> Option<&'static CheckMetadata> {
+    CHECK_METADATA.iter().find(|m| m.name == name)
+}
+
+/// Human-readable description of a check, including its default severity.
+pub fn describe_check(name: &str) -> Option<String> {
+    check_metadata(name).map(|m| {
+        format!(
+            "{} [{}]: {}",
+            m.name,
+            severity_label(m.default_severity),
+            m.description
+        )
+    })
+}
+
+/// Lowercase label for a severity, matching the SARIF default level mapping.
+pub fn severity_label(severity: Severity) -> &'static str {
+    match severity {
+        Severity::High => "high",
+        Severity::Medium => "medium",
+        Severity::Low => "low",
+    }
+}
+
+/// SARIF `level` for a severity. High/Medium map to `error`/`warning` and Low
+/// maps to `note`, matching the default level used in SARIF output.
+pub fn sarif_level(severity: Severity) -> &'static str {
+    match severity {
+        Severity::High => "error",
+        Severity::Medium => "warning",
+        Severity::Low => "note",
+    }
+}
+
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::collections::HashSet;

@@ -25,4 +25,14 @@ impl UninitializedStorageReadSafe {
     pub fn get_balance_fallback(env: Env) -> u128 {
         env.storage().persistent().get(&BALANCE_KEY).unwrap_or(0)
     }
+
+    /// ✅ Trapping unwrap() on a missing key aborts the transaction (fail-safe, Low)
+    pub fn get_balance_unwrap(env: Env) -> u128 {
+        env.storage().instance().get(&BALANCE_KEY).unwrap()
+    }
+
+    /// ✅ Trapping expect() on a missing key aborts the transaction (fail-safe, Low)
+    pub fn get_balance_expect(env: Env) -> u128 {
+        env.storage().instance().get(&BALANCE_KEY).expect("balance not set")
+    }
 }
