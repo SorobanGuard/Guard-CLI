@@ -21,8 +21,12 @@ impl Check for MutableGlobalStateCheck {
         visitor
             .out
             .into_iter()
-            .filter_map(|ItemStatic { mutability, ident, .. }| {
-                if matches!(mutability, syn::StaticMutability::Mut(_)) {
+            .filter_map(|ItemStatic { mutability, ident, ty, .. }| {
+                let type_text = format!("{:?}", ty);
+                let interior_mutable = ["Atomic", "Cell", "RefCell", "UnsafeCell", "Mutex", "RwLock", "OnceCell", "OnceLock"]
+                    .iter()
+                    .any(|marker| type_text.contains(marker));
+                if matches!(mutability, syn::StaticMutability::Mut(_)) || interior_mutable {
                     return Some(Finding {
                         check_name: CHECK_NAME.to_string(),
                         severity: Severity::High,
@@ -30,7 +34,7 @@ impl Check for MutableGlobalStateCheck {
                         line: ident.span().start().line,
                         function_name: String::new(),
                         description: format!(
-                            "`static mut {ident}` introduces mutable global state. \
+                            "`static {ident}` introduces mutable global state through an unsafe or interior-mutable value. \
                              In Soroban, contract instances are stateless between \
                              invocations — `static mut` is unsafe and its value is \
                              not persisted on-chain."

@@ -9,7 +9,7 @@ use syn::visit::{self, Visit};
 use syn::{Block, Expr, ExprMethodCall};
 
 const CHECK_NAME: &str = "unprotected-upgrade";
-const SENSITIVE_NAMES: &[&str] = &["upgrade", "migrate", "set_wasm", "replace_wasm"];
+const SENSITIVE_NAMES: &[&str] = &["upgrade", "migrate", "set_wasm", "replace_wasm", "set_code", "update_wasm", "update_code"];
 
 pub struct UnprotectedUpgradeCheck;
 
@@ -22,7 +22,7 @@ impl Check for UnprotectedUpgradeCheck {
         let mut out = Vec::new();
         for method in contractimpl_functions_excluding_test(file) {
             let name = method.sig.ident.to_string();
-            if is_sensitive_name(&name) && matches!(method.vis, syn::Visibility::Public(_)) {
+            if (is_sensitive_name(&name) || first_invoke_wasm_line(&method.block).is_some()) && matches!(method.vis, syn::Visibility::Public(_)) {
                 let env_name = env_param_name(&method.sig).unwrap_or_else(|| "env".to_string());
                 let address_names = util::address_param_names(&method.sig);
                 let sensitive_line = first_invoke_wasm_line(&method.block);
@@ -60,6 +60,10 @@ impl Check for UnprotectedUpgradeCheck {
 
 fn is_sensitive_name(name: &str) -> bool {
     SENSITIVE_NAMES.contains(&name)
+        || name.split('_').any(|segment| segment == "upgrade")
+        || name.starts_with("set_code")
+        || name.starts_with("update_wasm")
+        || name.starts_with("update_code")
 }
 
 fn first_invoke_wasm_line(block: &Block) -> Option<usize> {
@@ -75,7 +79,7 @@ struct InvokeWasmVisitor {
 
 impl<'ast> Visit<'ast> for InvokeWasmVisitor {
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
-        if self.line.is_none() && node.method == "invoke_wasm" {
+        if self.line.is_none() && matches!(node.method.to_string().as_str(), "invoke_wasm" | "update_current_contract_wasm") {
             self.line = Some(node.span().start().line);
         }
         visit::visit_expr_method_call(self, node);

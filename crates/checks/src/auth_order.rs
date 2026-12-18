@@ -137,6 +137,8 @@ struct FirstStorageWrite {
 }
 
 impl<'ast> Visit<'ast> for FirstStorageWrite {
+    fn visit_expr_closure(&mut self, _i: &'ast syn::ExprClosure) {}
+
     fn visit_expr_method_call(&mut self, i: &'ast ExprMethodCall) {
         if self.line.is_none() && is_storage_mutation_call(i) {
             self.line = Some(i.span().start().line);
@@ -159,6 +161,8 @@ struct FirstRequireAuth {
 }
 
 impl<'ast> Visit<'ast> for FirstRequireAuth {
+    fn visit_expr_closure(&mut self, _i: &'ast syn::ExprClosure) {}
+
     fn visit_stmt(&mut self, stmt: &'ast Stmt) {
         if let Stmt::Local(local) = stmt {
             if let (Some(name), Some(_init)) = (address_local_binding(&local.pat), &local.init) {
