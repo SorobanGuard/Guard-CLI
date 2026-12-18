@@ -8,7 +8,10 @@ use syn::visit::{self, Visit};
 use syn::{Block, Expr, ExprMethodCall};
 
 const CHECK_NAME: &str = "unprotected-token-mint";
-const MINT_NAMES: &[&str] = &["mint", "burn", "issue", "redeem", "create_tokens"];
+const MINT_NAMES: &[&str] = &["mint", "burn", "burn_from", "issue", "redeem", "create_tokens"];
+const BURN_NAMES: &[&str] = &["burn", "burn_from"];
+const HOLDER_PARAM_NAMES: &[&str] = &["from", "owner", "holder"];
+const ADMIN_HELPER_NAMES: &[&str] = &["read_admin", "get_admin", "admin", "owner"];
 
 pub struct UnprotectedTokenMintCheck;
 
@@ -24,8 +27,20 @@ impl Check for UnprotectedTokenMintCheck {
             if is_mint_name(&name) && matches!(method.vis, syn::Visibility::Public(_)) {
                 let env_name = env_param_name(&method.sig).unwrap_or_else(|| "env".to_string());
                 let address_names = util::address_param_names(&method.sig);
+                let holder_names = if is_burn_name(&name) {
+                    holder_param_names(&method.sig)
+                } else {
+                    Vec::new()
+                };
+                let admin_helpers = admin_helper_functions(file);
                 let sensitive_line = first_storage_mutation_line(&method.block);
-                let auth_line = first_valid_auth_line(method, &env_name, &address_names);
+                let auth_line = first_valid_auth_line(
+                    method,
+                    &env_name,
+                    &address_names,
+                    &holder_names,
+                    &admin_helpers,
+                );
 
                 let unprotected = match (sensitive_line, auth_line) {
                     (Some(sensitive), Some(auth)) => auth >= sensitive,
@@ -64,6 +79,67 @@ fn is_mint_name(name: &str) -> bool {
     MINT_NAMES.contains(&name)
 }
 
+fn is_burn_name(name: &str) -> bool {
+    BURN_NAMES.contains(&name)
+}
+
+fn holder_param_names(sig: &syn::Signature) -> Vec<String> {
+    let mut out = Vec::new();
+    for input in &sig.inputs {
+        if let syn::FnArg::Typed(pat_type) = input {
+            if let Some(name) = pat_ident_name(&pat_type.pat) {
+                if HOLDER_PARAM_NAMES.contains(&name.to_lowercase().as_str()) {
+                    out.push(name);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Collects names of same-file functions that look like admin accessors: either their
+/// name matches a known admin helper name, or their body loads from storage.
+fn admin_helper_functions(file: &syn::File) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    for item in &file.items {
+        if let syn::Item::Fn(func) = item {
+            let name = func.sig.ident.to_string();
+            let lower = name.to_lowercase();
+            let name_matches = ADMIN_HELPER_NAMES
+                .iter()
+                .any(|h| lower == *h || lower.contains(h));
+            let loads_storage = block_loads_from_storage(&func.block);
+            if name_matches || loads_storage {
+                out.insert(name);
+            }
+        }
+    }
+    out
+}
+
+fn block_loads_from_storage(block: &Block) -> bool {
+    let mut v = StorageLoadVisitor::default();
+    visit::visit_block(&mut v, block);
+    v.found
+}
+
+#[derive(Default)]
+struct StorageLoadVisitor {
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for StorageLoadVisitor {
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        if !self.found
+            && node.method == "get"
+            && receiver_chain_contains_storage(&node.receiver)
+        {
+            self.found = true;
+        }
+        visit::visit_expr_method_call(self, node);
+    }
+}
+
 fn first_storage_mutation_line(block: &Block) -> Option<usize> {
     let mut v = StorageMutationVisitor::default();
     visit::visit_block(&mut v, block);
@@ -92,9 +168,16 @@ impl<'ast> Visit<'ast> for StorageMutationVisitor {
 fn first_valid_auth_line(
     method: &syn::ImplItemFn,
     env_name: &str,
-    _address_names: &[String],
+    address_names: &[String],
+    holder_names: &[String],
+    admin_helpers: &std::collections::HashSet<String>,
 ) -> Option<usize> {
-    let mut scanner = AuthScanner::new(env_name.to_string(), _address_names.to_vec());
+    let mut scanner = AuthScanner::new(
+        env_name.to_string(),
+        address_names.to_vec(),
+        holder_names.to_vec(),
+        admin_helpers.clone(),
+    );
     scanner.visit_block(&method.block);
     scanner.first_valid_auth_line
 }
@@ -102,18 +185,43 @@ fn first_valid_auth_line(
 struct AuthScanner {
     env_name: String,
     address_names: Vec<String>,
+    holder_names: Vec<String>,
+    admin_helpers: std::collections::HashSet<String>,
     admin_vars: std::collections::HashSet<String>,
     first_valid_auth_line: Option<usize>,
 }
 
 impl AuthScanner {
-    fn new(env_name: String, address_names: Vec<String>) -> Self {
+    fn new(
+        env_name: String,
+        address_names: Vec<String>,
+        holder_names: Vec<String>,
+        admin_helpers: std::collections::HashSet<String>,
+    ) -> Self {
         Self {
             env_name,
             address_names,
+            holder_names,
+            admin_helpers,
             admin_vars: std::collections::HashSet::new(),
             first_valid_auth_line: None,
         }
+    }
+
+    fn is_admin_initializer(&self, expr: &Expr) -> bool {
+        if receiver_chain_contains_storage(expr) && receiver_chain_contains(expr, "get") {
+            return true;
+        }
+        if let Expr::Call(call) = expr {
+            if let Expr::Path(path) = &*call.func {
+                if let Some(ident) = path.path.get_ident() {
+                    if self.admin_helpers.contains(&ident.to_string()) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 }
 
@@ -121,13 +229,12 @@ impl<'ast> Visit<'ast> for AuthScanner {
     fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
         if let syn::Stmt::Local(local) = node {
             if let Some(init) = &local.init {
-                if receiver_chain_contains_storage(&init.expr)
-                    && receiver_chain_contains(&init.expr, "get")
-                {
-                    if let Some(var_name) = pat_ident_name(&local.pat) {
-                        if var_name.to_lowercase().contains("admin") || var_name.to_lowercase().contains("authority") {
-                            self.admin_vars.insert(var_name);
-                        }
+                if let Some(var_name) = pat_ident_name(&local.pat) {
+                    let lower = var_name.to_lowercase();
+                    let name_looks_admin =
+                        lower.contains("admin") || lower.contains("authority");
+                    if self.is_admin_initializer(&init.expr) && name_looks_admin {
+                        self.admin_vars.insert(var_name);
                     }
                 }
             }
@@ -137,7 +244,13 @@ impl<'ast> Visit<'ast> for AuthScanner {
 
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
         if self.first_valid_auth_line.is_none()
-            && is_valid_auth_call(node, &self.env_name, &self.address_names, &self.admin_vars)
+            && is_valid_auth_call(
+                node,
+                &self.env_name,
+                &self.address_names,
+                &self.holder_names,
+                &self.admin_vars,
+            )
         {
             self.first_valid_auth_line = Some(node.span().start().line);
         }
@@ -149,6 +262,7 @@ fn is_valid_auth_call(
     method_call: &ExprMethodCall,
     env_name: &str,
     _address_names: &[String],
+    holder_names: &[String],
     admin_vars: &std::collections::HashSet<String>,
 ) -> bool {
     if method_call.method != "require_auth" && method_call.method != "require_auth_for_args" {
@@ -162,6 +276,9 @@ fn is_valid_auth_call(
             if let Some(ident) = p.path.get_ident() {
                 let name = ident.to_string();
                 if admin_vars.contains(&name) {
+                    return true;
+                }
+                if holder_names.contains(&name) {
                     return true;
                 }
             }
@@ -282,6 +399,88 @@ impl C {
         let check = UnprotectedTokenMintCheck;
         let findings = check.run(&file, src);
         assert!(findings.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn passes_for_holder_authorised_burn() -> Result<(), syn::Error> {
+        let src = r#"
+#[contractimpl]
+impl C {
+    pub fn burn(env: Env, from: Address, amount: i128) {
+        from.require_auth();
+        env.storage().persistent().set(&0, &amount);
+    }
+}
+        "#;
+        let file = parse_file(src)?;
+        let check = UnprotectedTokenMintCheck;
+        let findings = check.run(&file, src);
+        assert!(findings.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn flags_unauthenticated_burn() -> Result<(), syn::Error> {
+        let src = r#"
+#[contractimpl]
+impl C {
+    pub fn burn(env: Env, from: Address, amount: i128) {
+        env.storage().persistent().set(&0, &amount);
+    }
+}
+        "#;
+        let file = parse_file(src)?;
+        let check = UnprotectedTokenMintCheck;
+        let findings = check.run(&file, src);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].function_name, "burn");
+        Ok(())
+    }
+
+    #[test]
+    fn passes_when_admin_loaded_through_helper() -> Result<(), syn::Error> {
+        let src = r#"
+fn read_admin(env: &Env) -> Address {
+    env.storage().instance().get(&0).unwrap()
+}
+
+#[contractimpl]
+impl C {
+    pub fn mint(env: Env, to: Address, amount: i128) {
+        let admin = read_admin(&env);
+        admin.require_auth();
+        env.storage().instance().set(&0, &amount);
+    }
+}
+        "#;
+        let file = parse_file(src)?;
+        let check = UnprotectedTokenMintCheck;
+        let findings = check.run(&file, src);
+        assert!(findings.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn flags_when_helper_returns_unrelated_address() -> Result<(), syn::Error> {
+        let src = r#"
+fn read_recipient(env: &Env) -> Address {
+    Address::generate(env)
+}
+
+#[contractimpl]
+impl C {
+    pub fn mint(env: Env, to: Address, amount: i128) {
+        let admin = read_recipient(&env);
+        admin.require_auth();
+        env.storage().instance().set(&0, &amount);
+    }
+}
+        "#;
+        let file = parse_file(src)?;
+        let check = UnprotectedTokenMintCheck;
+        let findings = check.run(&file, src);
+        assert_eq!(findings.len(), 1);
         Ok(())
     }
 

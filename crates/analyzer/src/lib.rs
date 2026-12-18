@@ -472,9 +472,107 @@ fn classify_rust_path(
     Ok(PathVerdict::Scan)
 }
 
+/// Whether an attribute is `#[cfg(test)]` or a `cfg(all(test, ..))` / `cfg(any(test, ..))`
+/// form that enables the item only in test builds (issue #1128, #397).
+fn is_cfg_test_attribute(attr: &syn::Attribute) -> bool {
+    if !attr.path().is_ident("cfg") {
+        return false;
+    }
+    let syn::Meta::List(list) = &attr.meta else {
+        return false;
+    };
+    let Ok(meta) = list.parse_args::<syn::Meta>() else {
+        return false;
+    };
+    fn meta_contains_test(meta: &syn::Meta) -> bool {
+        match meta {
+            syn::Meta::Path(p) => p.is_ident("test"),
+            syn::Meta::List(list) => {
+                let is_combinator = list.path.is_ident("all")
+                    || list.path.is_ident("any")
+                    || list.path.is_ident("not");
+                if !is_combinator {
+                    return false;
+                }
+                let Ok(nested) = list.parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                ) else {
+                    return false;
+                };
+                nested.iter().any(meta_contains_test)
+            }
+            syn::Meta::NameValue(_) => false,
+        }
+    }
+    meta_contains_test(&meta)
+}
+
+/// Whether an item carries a `#[cfg(test)]`-style attribute.
+fn has_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(is_cfg_test_attribute)
+}
+
+/// Resolve the file a `mod x;` declaration in `declaring_file` refers to: `x.rs` or
+/// `x/mod.rs` next to the declaring file (or, for a crate root `lib.rs`/`main.rs`, in
+/// the same directory). Returns `None` when neither candidate exists.
+fn resolve_out_of_line_module(declaring_file: &Path, module_name: &str) -> Option<PathBuf> {
+    let dir = declaring_file.parent()?;
+    let flat = dir.join(format!("{module_name}.rs"));
+    if flat.is_file() {
+        return Some(flat);
+    }
+    let nested = dir.join(module_name).join("mod.rs");
+    if nested.is_file() {
+        return Some(nested);
+    }
+    None
+}
+
+/// Collect the files reached through out-of-line `#[cfg(test)] mod x;` declarations,
+/// starting from `seed_files` and following nested declarations transitively.
+///
+/// `src/test.rs` has no `#[cfg(test)]` of its own, so without this the analyzer scans
+/// it as production code (issue #1128).
+fn collect_cfg_test_module_files(seed_files: &[PathBuf]) -> HashSet<PathBuf> {
+    let mut excluded: HashSet<PathBuf> = HashSet::new();
+    let mut queue: Vec<PathBuf> = seed_files.to_vec();
+
+    while let Some(file) = queue.pop() {
+        let Ok(content) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let Ok(parsed) = syn::parse_file(&content) else {
+            continue;
+        };
+        for item in &parsed.items {
+            let syn::Item::Mod(item_mod) = item else {
+                continue;
+            };
+            // Inline `mod tests { .. }` blocks are handled by the checks themselves.
+            if item_mod.content.is_some() {
+                continue;
+            }
+            if !has_cfg_test_attr(&item_mod.attrs) {
+                continue;
+            }
+            let name = item_mod.ident.to_string();
+            let Some(target) = resolve_out_of_line_module(&file, &name) else {
+                continue;
+            };
+            let canonical = target.canonicalize().unwrap_or(target);
+            if excluded.insert(canonical.clone()) {
+                queue.push(canonical);
+            }
+        }
+    }
+
+    excluded
+}
+
 /// Collect `.rs` paths under `root`, applying exclude/include glob filters and skipping
 /// files that carry a generated-file header. Returns `(paths, files_skipped)` where
-/// `files_skipped` is the count of files omitted due to the generated-file header.
+/// `files_skipped` is the count of files omitted due to the generated-file header or
+/// because they are reached only through an out-of-line `#[cfg(test)] mod x;`.
 fn collect_rust_paths(
     root: &Path,
     excludes: &[String],
@@ -487,8 +585,7 @@ fn collect_rust_paths(
         return Ok((vec![root.to_path_buf()], 0));
     }
 
-    let mut files_skipped = 0;
-    let mut paths = Vec::new();
+    let mut candidates: Vec<PathBuf> = Vec::new();
     for entry in WalkDir::new(root).follow_links(false).into_iter() {
         let entry = match entry {
             Ok(e) => e,
@@ -520,16 +617,31 @@ fn collect_rust_paths(
         if is_ignored_path(path) {
             continue;
         }
-        let label = path.strip_prefix(root).unwrap_or(path);
-        match classify_rust_path(path, label, &exclude_patterns, &include_patterns) {
-            Ok(PathVerdict::Scan) => paths.push(path.to_path_buf()),
+        candidates.push(path.to_path_buf());
+    }
+
+    // Resolve out-of-line `#[cfg(test)] mod x;` declarations from every candidate so
+    // test-only files (e.g. `src/test.rs`) are excluded from production scanning.
+    let cfg_test_files = collect_cfg_test_module_files(&candidates);
+
+    let mut files_skipped = 0;
+    let mut paths = Vec::new();
+    for path in candidates {
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if cfg_test_files.contains(&canonical) {
+            files_skipped += 1;
+            continue;
+        }
+        let label = path.strip_prefix(root).unwrap_or(&path);
+        match classify_rust_path(&path, label, &exclude_patterns, &include_patterns) {
+            Ok(PathVerdict::Scan) => paths.push(path),
             Ok(PathVerdict::GeneratedSkip) => files_skipped += 1,
             Ok(PathVerdict::Reject) => {}
             // An unreadable file must not abort the whole scan (a `0600` file in a shared
             // checkout, a broken symlink, a race with WalkDir's listing). Warn naming the
             // path and skip it, matching the warn-and-continue precedent for check panics.
             Err(e) => {
-                warn_skipping_unreadable(path, e);
+                warn_skipping_unreadable(&path, e);
                 continue;
             }
         }
@@ -822,6 +934,65 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn skips_out_of_line_cfg_test_module_files() {
+        let root = std::env::temp_dir().join(format!(
+            "soroban-guard-cfg-test-mod-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "#[cfg(test)]\nmod test;\n\npub fn production() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/test.rs"),
+            "extern crate std;\nconst ADMIN: &str = \"GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7\";\n",
+        )
+        .unwrap();
+
+        let (findings, files_scanned, files_skipped, _) =
+            scan_directory(&root, &[], &[]).unwrap();
+
+        assert_eq!(files_scanned, 1, "only src/lib.rs should be scanned");
+        assert_eq!(files_skipped, 1, "src/test.rs should be counted as skipped");
+        assert!(
+            findings.is_empty(),
+            "test-only file must not produce production findings, got {findings:?}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn skips_out_of_line_cfg_all_test_module_files() {
+        let root = std::env::temp_dir().join(format!(
+            "soroban-guard-cfg-all-test-mod-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "#[cfg(all(test, feature = \"foo\"))]\nmod test;\n\npub fn production() {}\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/test.rs"), "pub fn helper() {}\n").unwrap();
+
+        let (_, files_scanned, files_skipped, _) = scan_directory(&root, &[], &[]).unwrap();
+
+        assert_eq!(files_scanned, 1);
+        assert_eq!(files_skipped, 1);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn scan_single_rs_file_directly() {

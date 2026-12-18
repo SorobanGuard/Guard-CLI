@@ -236,9 +236,9 @@ impl<'ast> Visit<'ast> for AuthGateScan {
                     && receiver_chain_contains(&init.expr, "get")
                 {
                     if let Some(var_name) = pat_ident_name(&local.pat) {
-                        if is_admin_var_name(&var_name) {
-                            self.storage_read_vars.insert(var_name);
-                        }
+                        // Provenance: any local initialised from a storage read is
+                        // treated as a potential stored admin, regardless of its name.
+                        self.storage_read_vars.insert(var_name);
                     }
                 }
             }
@@ -594,6 +594,59 @@ impl C {
         )?;
         let hits = UnprotectedAdminCheck::new().run(&file, "");
         assert!(hits.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn passes_when_storage_loaded_local_named_old_require_auth() -> Result<(), syn::Error> {
+        let file = parse_file(
+            r#"
+use soroban_sdk::{contractimpl, Address, Env};
+
+pub struct C;
+
+#[contractimpl]
+impl C {
+    pub fn set_admin(env: Env, new_admin: Address) {
+        let old: Address = env.storage().instance().get(&K::Admin).unwrap_or_else(|| panic!());
+        old.require_auth();
+        env.storage().instance().set(&K::Admin, &new_admin);
+    }
+
+    pub fn pause(env: Env) {
+        let a: Address = env.storage().instance().get(&K::Admin).unwrap_or_else(|| panic!());
+        a.require_auth();
+        env.storage().instance().set(&K::Paused, &true);
+    }
+}
+"#,
+        )?;
+        let hits = UnprotectedAdminCheck::new().run(&file, "");
+        assert!(hits.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn flags_require_auth_on_plain_parameter() -> Result<(), syn::Error> {
+        let file = parse_file(
+            r#"
+use soroban_sdk::{contractimpl, Address, Env};
+
+pub struct C;
+
+#[contractimpl]
+impl C {
+    pub fn grant_role(env: Env, a: Address, r: u32) {
+        a.require_auth();
+        let _ = (env, r);
+    }
+}
+"#,
+        )?;
+        let hits = UnprotectedAdminCheck::new().run(&file, "");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].severity, Severity::High);
+        assert_eq!(hits[0].function_name, "grant_role");
         Ok(())
     }
 }
