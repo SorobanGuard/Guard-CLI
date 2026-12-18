@@ -36,6 +36,10 @@ impl Check for MissingBalanceCheck {
             transfers.sort_unstable();
             let mut balances = scan.balances;
             balances.sort_unstable();
+            let mut auths = scan.auths;
+            auths.sort_unstable();
+            let mut state_writes = scan.state_writes;
+            state_writes.sort_unstable();
 
             // Evaluate each transfer call site independently: a finding is emitted for
             // every transfer that has no balance()/authorized() call between the previous
@@ -49,17 +53,46 @@ impl Check for MissingBalanceCheck {
                     .iter()
                     .any(|&bal| bal > prev_transfer && bal < transfer_pos);
                 if !guarded {
+                    // #1134: a SEP-41 `transfer` traps atomically on insufficient balance, so
+                    // the missing `balance()` check only matters when the contract has already
+                    // recorded state derived from the unchecked amount (state written before
+                    // the transfer, relying on trap atomicity to roll it back) or when the
+                    // sender is not authenticated in this function.
+                    let authenticated = auths
+                        .iter()
+                        .any(|&auth| auth > prev_transfer && auth < transfer_pos);
+                    let state_written_first = state_writes
+                        .iter()
+                        .any(|&w| w > prev_transfer && w < transfer_pos);
+                    let severity = if state_written_first || !authenticated {
+                        Severity::High
+                    } else {
+                        Severity::Low
+                    };
+                    let description = if severity == Severity::High {
+                        format!(
+                            "Function `{fn_name}` calls `transfer` or `transfer_from` without a \
+                             preceding `balance()` or `authorized()` check, and either the sender \
+                             is not authenticated here or contract state is written before the \
+                             transfer. An invalid transfer may panic and disrupt multi-step \
+                             atomic operations."
+                        )
+                    } else {
+                        format!(
+                            "Function `{fn_name}` calls `transfer` or `transfer_from` without a \
+                             preceding `balance()` or `authorized()` check. The sender is \
+                             authenticated and no state is written before the transfer, so the \
+                             token's own trap on insufficient balance is sufficient; this is \
+                             informational."
+                        )
+                    };
                     out.push(Finding {
                         check_name: CHECK_NAME.to_string(),
-                        severity: Severity::High,
+                        severity,
                         file_path: String::new(),
                         line: transfer_pos.0,
                         function_name: fn_name.clone(),
-                        description: format!(
-                            "Function `{fn_name}` calls `transfer` or `transfer_from` without a \
-                             preceding `balance()` or `authorized()` check. An invalid transfer may \
-                             cause a runtime panic that disrupts multi-step atomic operations."
-                        ),
+                        description,
                         rule_url: Some(
                             "https://github.com/SorobanGuard/Guard-CLI/blob/main/docs/checks.md#missing-balance-check-high"
                                 .to_string(),
@@ -98,6 +131,11 @@ struct BodyScan {
     token_client_aliases: HashSet<String>,
     transfers: Vec<(usize, usize)>,
     balances: Vec<(usize, usize)>,
+    /// Positions of `require_auth()` calls (sender authentication).
+    auths: Vec<(usize, usize)>,
+    /// Positions of storage/state writes (`storage().set(...)`, `persistent().set(...)`,
+    /// `instance().set(...)`, `temporary().set(...)`, `update_*`, etc.).
+    state_writes: Vec<(usize, usize)>,
 }
 
 impl BodyScan {
@@ -152,12 +190,18 @@ impl<'ast> Visit<'ast> for BodyScan {
 
     fn visit_expr_method_call(&mut self, i: &'ast ExprMethodCall) {
         let method = i.method.to_string();
+        let start = i.method.span().start();
+        let pos = (start.line, start.column);
+        if method == "require_auth" {
+            self.auths.push(pos);
+        }
+        if is_state_write_method(&method) {
+            self.state_writes.push(pos);
+        }
         let on_token_client = ident_of(&i.receiver)
             .map(|r| self.is_token_binding(&r))
             .unwrap_or(false);
         if on_token_client {
-            let start = i.method.span().start();
-            let pos = (start.line, start.column);
             match method.as_str() {
                 "transfer" | "transfer_from" => self.transfers.push(pos),
                 "balance" | "authorized" => self.balances.push(pos),
@@ -166,6 +210,14 @@ impl<'ast> Visit<'ast> for BodyScan {
         }
         visit::visit_expr_method_call(self, i);
     }
+}
+
+/// Heuristic: does `method` look like a storage/state write?
+fn is_state_write_method(method: &str) -> bool {
+    matches!(
+        method,
+        "set" | "update" | "remove" | "push" | "push_back" | "extend_ttl" | "bump"
+    ) || method.starts_with("update_")
 }
 
 /// Name bound by a `let` pattern, digging through an explicit type annotation.
@@ -421,6 +473,53 @@ impl C {
     /// non-token-client value must not permanently remove the outer binding from tracking.
     /// After the inner block exits, the outer `token` binding must still be live, so an
     /// unguarded `transfer` call on it after the block must still be flagged.
+    /// #1134: an authenticated vault deposit/withdraw must not produce a High finding.
+    #[test]
+    fn authenticated_vault_deposit_is_not_high() {
+        let src = r#"
+#[contractimpl]
+impl Vault {
+    pub fn deposit(env: Env, user: Address, amount: i128) {
+        user.require_auth();
+        let c = token::Client::new(&env, &token_id);
+        c.transfer(&user, &env.current_contract_address(), &amount);
+    }
+    pub fn withdraw(env: Env, user: Address, amount: i128) {
+        user.require_auth();
+        let c = token::Client::new(&env, &token_id);
+        c.transfer(&env.current_contract_address(), &user, &amount);
+    }
+}
+"#;
+        let file = parse_file(src).unwrap();
+        let hits = MissingBalanceCheck.run(&file, "");
+        assert_eq!(hits.len(), 2);
+        assert!(
+            hits.iter().all(|f| f.severity != Severity::High),
+            "authenticated vault transfers must not be High: {hits:?}"
+        );
+    }
+
+    /// #1134: state written before the transfer (relying on trap atomicity) stays High.
+    #[test]
+    fn state_written_before_transfer_stays_high() {
+        let src = r#"
+#[contractimpl]
+impl Vault {
+    pub fn deposit(env: Env, user: Address, amount: i128) {
+        user.require_auth();
+        let c = token::Client::new(&env, &token_id);
+        env.storage().persistent().set(&DataKey::Balance(user.clone()), &amount);
+        c.transfer(&user, &env.current_contract_address(), &amount);
+    }
+}
+"#;
+        let file = parse_file(src).unwrap();
+        let hits = MissingBalanceCheck.run(&file, "");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].severity, Severity::High);
+    }
+
     #[test]
     fn nested_block_shadow_does_not_suppress_outer_token_binding() {
         let src = r#"

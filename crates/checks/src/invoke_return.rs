@@ -2,6 +2,7 @@
 
 use crate::util::contractimpl_functions_excluding_test;
 use crate::{Check, Finding, Severity};
+use std::collections::HashSet;
 use syn::visit::{self, Visit};
 use syn::{Block, Expr, ExprMethodCall, File, Ident, Pat, Stmt};
 
@@ -21,6 +22,7 @@ impl Check for UncheckedInvokeReturnCheck {
             let mut scan = InvokeReturnScan {
                 fn_name,
                 findings: Vec::new(),
+                client_locals: collect_client_locals(&method.block),
             };
             scan.visit_block(&method.block);
             out.extend(scan.findings);
@@ -32,6 +34,8 @@ impl Check for UncheckedInvokeReturnCheck {
 struct InvokeReturnScan {
     fn_name: String,
     findings: Vec<Finding>,
+    /// Names of locals known to hold a typed client (`*Client`).
+    client_locals: HashSet<String>,
 }
 
 impl InvokeReturnScan {
@@ -58,6 +62,19 @@ impl InvokeReturnScan {
             ),
         });
     }
+
+    fn is_flagged_call(&self, m: &ExprMethodCall) -> bool {
+        is_invoke_contract(m) || self.is_client_try_call(m)
+    }
+
+    /// Returns `true` for `try_*` method calls on a typed client receiver.
+    fn is_client_try_call(&self, m: &ExprMethodCall) -> bool {
+        let method = m.method.to_string();
+        if !method.starts_with("try_") {
+            return false;
+        }
+        is_client_receiver(&m.receiver, &self.client_locals)
+    }
 }
 
 impl<'ast> Visit<'ast> for InvokeReturnScan {
@@ -66,14 +83,16 @@ impl<'ast> Visit<'ast> for InvokeReturnScan {
             match stmt {
                 // Bare expression statement (semicolon present): `env.invoke_contract(...);`
                 Stmt::Expr(Expr::MethodCall(m), Some(_)) => {
-                    if is_invoke_contract(m) {
+                    if self.is_flagged_call(m) {
                         self.push_finding(m);
                     }
                 }
                 // Local variable binding: `let _ = env.invoke_contract(...);`
                 Stmt::Local(local) => {
                     if let Some(init) = &local.init {
-                        if let Some(m) = extract_invoke_contract(&init.expr) {
+                        if let Some(m) = extract_flagged_call(&init.expr, |m| {
+                            self.is_flagged_call(m)
+                        }) {
                             let pat = match &local.pat {
                                 Pat::Type(pt) => &*pt.pat,
                                 other => other,
@@ -104,16 +123,19 @@ fn is_invoke_contract(m: &ExprMethodCall) -> bool {
     m.method == "invoke_contract" || m.method == "invoke_contract_check"
 }
 
-fn extract_invoke_contract(expr: &Expr) -> Option<&ExprMethodCall> {
+fn extract_flagged_call<'e, F>(expr: &'e Expr, is_flagged: F) -> Option<&'e ExprMethodCall>
+where
+    F: Fn(&ExprMethodCall) -> bool + Copy,
+{
     match expr {
         Expr::MethodCall(m) => {
-            if is_invoke_contract(m) {
+            if is_flagged(m) {
                 Some(m)
             } else {
-                extract_invoke_contract(&m.receiver)
+                extract_flagged_call(&m.receiver, is_flagged)
             }
         }
-        Expr::Paren(p) => extract_invoke_contract(&p.expr),
+        Expr::Paren(p) => extract_flagged_call(&p.expr, is_flagged),
         // A `?` on the invoke call already propagates a callee failure to the
         // caller — it is the opposite of silently ignoring it. Any discarded
         // binding here (e.g. `let _ = env.invoke_contract(...)?;`) only throws
@@ -121,6 +143,78 @@ fn extract_invoke_contract(expr: &Expr) -> Option<&ExprMethodCall> {
         Expr::Try(_) => None,
         _ => None,
     }
+}
+
+/// Returns `true` if `expr` is a typed-client expression: a `*Client::new(…)`
+/// call, a path ending in `*Client`, or a local previously bound from one.
+fn is_client_expr(expr: &Expr, client_locals: &HashSet<String>) -> bool {
+    match expr {
+        Expr::MethodCall(m) => {
+            if m.method == "new" {
+                return is_client_path(&m.receiver);
+            }
+            is_client_expr(&m.receiver, client_locals)
+        }
+        Expr::Call(c) => match &*c.func {
+            Expr::Path(p) => is_client_path(&p.path),
+            _ => false,
+        },
+        Expr::Path(p) => {
+            if is_client_path(&p.path) {
+                return true;
+            }
+            p.path
+                .get_ident()
+                .map(|id| client_locals.contains(&id.to_string()))
+                .unwrap_or(false)
+        }
+        Expr::Paren(p) => is_client_expr(&p.expr, client_locals),
+        Expr::Reference(r) => is_client_expr(&r.expr, client_locals),
+        Expr::Try(t) => is_client_expr(&t.expr, client_locals),
+        _ => false,
+    }
+}
+
+fn is_client_receiver(expr: &Expr, client_locals: &HashSet<String>) -> bool {
+    is_client_expr(expr, client_locals)
+}
+
+/// Returns `true` if the path's last segment is a `*Client` type/constructor.
+fn is_client_path(path: &syn::Path) -> bool {
+    path.segments
+        .last()
+        .map(|seg| seg.ident.to_string().ends_with("Client"))
+        .unwrap_or(false)
+}
+
+/// Collects names of locals bound from typed-client expressions within `block`.
+fn collect_client_locals(block: &Block) -> HashSet<String> {
+    struct Collector {
+        locals: HashSet<String>,
+    }
+
+    impl<'ast> Visit<'ast> for Collector {
+        fn visit_local(&mut self, local: &'ast syn::Local) {
+            if let Some(init) = &local.init {
+                let pat = match &local.pat {
+                    Pat::Type(pt) => &*pt.pat,
+                    other => other,
+                };
+                if let Pat::Ident(pi) = pat {
+                    if is_client_expr(&init.expr, &self.locals) {
+                        self.locals.insert(pi.ident.to_string());
+                    }
+                }
+            }
+            visit::visit_local(self, local);
+        }
+    }
+
+    let mut collector = Collector {
+        locals: HashSet::new(),
+    };
+    collector.visit_block(block);
+    collector.locals
 }
 
 struct IdentUsageVisitor<'a> {
@@ -403,5 +497,149 @@ impl C {
 }
 "#);
         assert!(hits.is_empty(), "RHS of shadowing let reads original binding — should pass; got: {hits:#?}");
+    }
+
+    #[test]
+    fn flags_client_try_call_unused_binding() {
+        let hits = run(r#"
+use soroban_sdk::{contractimpl, symbol_short, Env, Address};
+pub mod token { soroban_sdk::contractclient!(pub struct Client); }
+pub struct C;
+#[contractimpl]
+impl C {
+    pub fn pay(env: Env, tok: Address, from: Address, to: Address, amount: i128) {
+        let c = token::Client::new(&env, &tok);
+        let r = c.try_transfer(&from, &to, &amount);
+        env.events().publish((symbol_short!("pay"),), amount);
+    }
+}
+"#);
+        assert_eq!(hits.len(), 1, "unused try_* result should be flagged; got: {hits:#?}");
+    }
+
+    #[test]
+    fn flags_client_try_call_bare_statement() {
+        let hits = run(r#"
+use soroban_sdk::{contractimpl, Env, Address};
+pub mod token { soroban_sdk::contractclient!(pub struct Client); }
+pub struct C;
+#[contractimpl]
+impl C {
+    pub fn pay(env: Env, tok: Address, from: Address, to: Address, amount: i128) {
+        let c = token::Client::new(&env, &tok);
+        c.try_transfer(&from, &to, &amount);
+    }
+}
+"#);
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn flags_client_try_call_let_underscore() {
+        let hits = run(r#"
+use soroban_sdk::{contractimpl, Env, Address};
+pub mod token { soroban_sdk::contractclient!(pub struct Client); }
+pub struct C;
+#[contractimpl]
+impl C {
+    pub fn pay(env: Env, tok: Address, from: Address, to: Address, amount: i128) {
+        let c = token::Client::new(&env, &tok);
+        let _ = c.try_transfer(&from, &to, &amount);
+    }
+}
+"#);
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn flags_client_try_call_shadowed_without_use() {
+        let hits = run(r#"
+use soroban_sdk::{contractimpl, Env, Address};
+pub mod token { soroban_sdk::contractclient!(pub struct Client); }
+pub struct C;
+#[contractimpl]
+impl C {
+    pub fn pay(env: Env, tok: Address, from: Address, to: Address, amount: i128) {
+        let c = token::Client::new(&env, &tok);
+        let r = c.try_transfer(&from, &to, &amount);
+        let r = 5i128;
+        let _ = r;
+    }
+}
+"#);
+        assert_eq!(hits.len(), 1, "shadowing let should not count as a use; got: {hits:#?}");
+    }
+
+    #[test]
+    fn passes_client_try_call_matched() {
+        let hits = run(r#"
+use soroban_sdk::{contractimpl, panic_with_error, Env, Address};
+pub mod token { soroban_sdk::contractclient!(pub struct Client); }
+pub struct C;
+#[contractimpl]
+impl C {
+    pub fn pay(env: Env, tok: Address, from: Address, to: Address, amount: i128) {
+        let c = token::Client::new(&env, &tok);
+        let r = c.try_transfer(&from, &to, &amount);
+        match r {
+            Ok(Ok(_)) => {}
+            _ => panic_with_error!(&env, Error::Failed),
+        }
+    }
+}
+"#);
+        assert!(hits.is_empty(), "matched try_* result should pass; got: {hits:#?}");
+    }
+
+    #[test]
+    fn passes_client_try_call_if_let() {
+        let hits = run(r#"
+use soroban_sdk::{contractimpl, Env, Address};
+pub mod token { soroban_sdk::contractclient!(pub struct Client); }
+pub struct C;
+#[contractimpl]
+impl C {
+    pub fn pay(env: Env, tok: Address, from: Address, to: Address, amount: i128) {
+        let c = token::Client::new(&env, &tok);
+        let r = c.try_transfer(&from, &to, &amount);
+        if let Ok(Ok(_)) = r {
+        }
+    }
+}
+"#);
+        assert!(hits.is_empty(), "if-let on try_* result should pass; got: {hits:#?}");
+    }
+
+    #[test]
+    fn passes_client_try_call_propagated() {
+        let hits = run(r#"
+use soroban_sdk::{contractimpl, Env, Address};
+pub mod token { soroban_sdk::contractclient!(pub struct Client); }
+pub struct C;
+#[contractimpl]
+impl C {
+    pub fn pay(env: Env, tok: Address, from: Address, to: Address, amount: i128) -> Result<(), soroban_sdk::Error> {
+        let c = token::Client::new(&env, &tok);
+        let _ = c.try_transfer(&from, &to, &amount)?;
+        Ok(())
+    }
+}
+"#);
+        assert!(hits.is_empty(), "propagated try_* result should pass; got: {hits:#?}");
+    }
+
+    #[test]
+    fn passes_non_client_try_call() {
+        let hits = run(r#"
+use soroban_sdk::{contractimpl, Env};
+pub struct C;
+#[contractimpl]
+impl C {
+    pub fn f(env: Env) {
+        let r = some_helper().try_something();
+    }
+}
+"#);
+        assert!(hits.is_empty(), "non-client try_* call should pass; got: {hits:#?}");
     }
 }

@@ -4,7 +4,7 @@ use crate::util::{contractimpl_functions_excluding_test, receiver_chain_contains
 use crate::{Check, Finding, Severity};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
-use syn::{Expr, ExprMethodCall, File};
+use syn::{Expr, ExprIndex, ExprMethodCall, File};
 
 /// Returns true when `expr` is **exactly** `.get(…)`/`.get_unchecked(…)` chained directly onto a
 /// `.storage()` receiver chain — the same pattern that
@@ -87,6 +87,66 @@ impl PanicVisitor<'_> {
             ),
         });
     }
+
+    fn push_index(&mut self, line: usize) {
+        self.out.push(Finding {
+            check_name: CHECK_NAME.to_string(),
+            severity: Severity::Medium,
+            file_path: String::new(),
+            line,
+            function_name: self.fn_name.clone(),
+            description: format!(
+                "Indexing in `{}` can panic on an out-of-bounds index, aborting the \
+                 transaction with an unhelpful error.",
+                self.fn_name
+            ),
+            rule_url: Some(
+                "https://github.com/SorobanGuard/Guard-CLI/blob/main/docs/checks.md#panic-in-contract-medium"
+                    .to_string(),
+            ),
+            suggestion: Some(
+                "Use `soroban_sdk::Vec::get(i)` (which returns `Option`) and handle the \
+                 `None` case explicitly instead of indexing."
+                    .to_string(),
+            ),
+        });
+    }
+}
+
+/// Returns the statically known length of an array literal receiver, if any.
+fn array_literal_len(expr: &Expr) -> Option<usize> {
+    match expr {
+        Expr::Array(a) => Some(a.elems.len()),
+        Expr::Reference(r) => array_literal_len(&r.expr),
+        Expr::Paren(p) => array_literal_len(&p.expr),
+        Expr::Group(g) => array_literal_len(&g.expr),
+        _ => None,
+    }
+}
+
+/// Returns the value of an integer literal index, if the index is a plain literal.
+fn literal_index_value(expr: &Expr) -> Option<u128> {
+    match expr {
+        Expr::Lit(l) => match &l.lit {
+            syn::Lit::Int(i) => i.base10_parse::<u128>().ok(),
+            _ => None,
+        },
+        Expr::Paren(p) => literal_index_value(&p.expr),
+        Expr::Group(g) => literal_index_value(&g.expr),
+        _ => None,
+    }
+}
+
+/// True when `i` is an index expression that is statically known to be in range
+/// (an integer literal indexing an array literal of known length).
+fn is_statically_in_range_index(i: &ExprIndex) -> bool {
+    let Some(len) = array_literal_len(&i.expr) else {
+        return false;
+    };
+    match literal_index_value(&i.index) {
+        Some(idx) => idx < len as u128,
+        None => false,
+    }
 }
 
 impl<'ast> Visit<'ast> for PanicVisitor<'_> {
@@ -104,6 +164,13 @@ impl<'ast> Visit<'ast> for PanicVisitor<'_> {
             self.push(i.span().start().line, &format!(".{name}()"));
         }
         visit::visit_expr_method_call(self, i);
+    }
+
+    fn visit_expr_index(&mut self, i: &'ast ExprIndex) {
+        if !is_statically_in_range_index(i) {
+            self.push_index(i.span().start().line);
+        }
+        visit::visit_expr_index(self, i);
     }
 }
 
@@ -211,5 +278,60 @@ impl C {
 }
 "#);
         assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn flags_dynamic_index() {
+        let hits = run(r#"
+use soroban_sdk::{contractimpl, Env};
+pub struct C;
+#[contractimpl]
+impl C {
+    pub fn f(_env: Env, a: u32) -> u32 {
+        let arr = [1u32, 2, 3];
+        arr[a as usize]
+    }
+}
+"#);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].severity, Severity::Medium);
+        assert_eq!(hits[0].check_name, "panic-in-contract");
+        assert!(hits[0]
+            .suggestion
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Vec::get"));
+    }
+
+    #[test]
+    fn ignores_in_range_literal_index() {
+        let hits = run(r#"
+use soroban_sdk::{contractimpl, Env};
+pub struct C;
+#[contractimpl]
+impl C {
+    pub fn f(_env: Env) -> u32 {
+        let arr = [1u32, 2, 3];
+        arr[0]
+    }
+}
+"#);
+        assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn flags_out_of_range_literal_index() {
+        let hits = run(r#"
+use soroban_sdk::{contractimpl, Env};
+pub struct C;
+#[contractimpl]
+impl C {
+    pub fn f(_env: Env) -> u32 {
+        let arr = [1u32, 2, 3];
+        arr[5]
+    }
+}
+"#);
+        assert_eq!(hits.len(), 1);
     }
 }

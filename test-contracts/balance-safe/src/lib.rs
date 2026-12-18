@@ -15,4 +15,20 @@ impl BalanceSafe {
         }
         token_client.transfer(&from, &to, &amount);
     }
+
+    // ✅ authenticated vault deposit: SEP-41 transfer traps on insufficient
+    // balance, so no explicit balance() check is required (#1134)
+    pub fn deposit(env: Env, token: Address, user: Address, amount: i128) {
+        user.require_auth();
+        let token_client = soroban_sdk::token::Client::new(&env, &token);
+        token_client.transfer(&user, &env.current_contract_address(), &amount);
+    }
+
+    // ✅ authenticated vault withdraw: SEP-41 transfer traps on insufficient
+    // balance, so no explicit balance() check is required (#1134)
+    pub fn withdraw(env: Env, token: Address, user: Address, amount: i128) {
+        user.require_auth();
+        let token_client = soroban_sdk::token::Client::new(&env, &token);
+        token_client.transfer(&env.current_contract_address(), &user, &amount);
+    }
 }

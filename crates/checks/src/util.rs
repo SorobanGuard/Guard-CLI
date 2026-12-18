@@ -328,6 +328,171 @@ pub(crate) fn is_invoke_contract_method_name(name: &str) -> bool {
     )
 }
 
+/// Is `name` a generated typed-client type name, i.e. does it end in `Client`
+/// (e.g. `TokenClient`, `token::Client`)? Used to recognise receivers of
+/// typed-client `try_*` calls.
+pub(crate) fn is_client_type_name(name: &str) -> bool {
+    name.ends_with("Client")
+}
+
+/// Does `expr` look like a typed-client receiver — a path/field whose last
+/// segment ends in `Client` (e.g. `TokenClient::new(..)`), or a local binding
+/// that was initialised from such a constructor? `client_locals` holds the
+/// names of locals known to hold a client.
+pub(crate) fn is_client_receiver(expr: &Expr, client_locals: &HashSet<String>) -> bool {
+    match expr {
+        Expr::Path(p) => p
+            .path
+            .get_ident()
+            .map(|i| client_locals.contains(&i.to_string()))
+            .unwrap_or(false),
+        Expr::Call(call) => match &*call.func {
+            Expr::Path(p) => p
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| is_client_type_name(&s.ident.to_string())),
+            _ => false,
+        },
+        Expr::MethodCall(m) => is_client_receiver(&m.receiver, client_locals),
+        Expr::Field(f) => is_client_receiver(&f.base, client_locals),
+        _ => false,
+    }
+}
+
+/// If `expr` is a typed-client constructor call (`SomeClient::new(..)` or
+/// `token::Client::new(..)`), return `true`.
+pub(crate) fn is_client_constructor(expr: &Expr) -> bool {
+    let Expr::Call(call) = expr else {
+        return false;
+    };
+    let Expr::Path(p) = &*call.func else {
+        return false;
+    };
+    let Some(last) = p.path.segments.last() else {
+        return false;
+    };
+    if last.ident != "new" {
+        return false;
+    }
+    let Some(prev) = p.path.segments.iter().rev().nth(1) else {
+        return false;
+    };
+    is_client_type_name(&prev.ident.to_string())
+}
+
+/// Collect the names of locals bound to a typed-client constructor, e.g.
+/// `let c = token::Client::new(&env, &id);` or `let c = TokenClient::new(..)`.
+pub(crate) fn client_local_names(stmts: &[syn::Stmt]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for stmt in stmts {
+        if let syn::Stmt::Local(local) = stmt {
+            if let Some(init) = &local.init {
+                if is_client_constructor(&init.expr) {
+                    if let Some(name) = pat_ident_name(&local.pat) {
+                        out.insert(name);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Is `name` a `try_*` typed-client method name (e.g. `try_transfer`)?
+pub(crate) fn is_try_method_name(name: &str) -> bool {
+    name.starts_with("try_")
+}
+
+/// Is `expr` a call to a `try_*` method on a typed-client receiver?
+pub(crate) fn is_client_try_call(expr: &Expr, client_locals: &HashSet<String>) -> bool {
+    let Expr::MethodCall(m) = expr else {
+        return false;
+    };
+    is_try_method_name(&m.method.to_string()) && is_client_receiver(&m.receiver, client_locals)
+}
+
+/// Does `ident` appear anywhere in `expr` as a path root (i.e. is the binding
+/// read)? Used by the "bound to a local that is never used afterwards" logic.
+pub(crate) fn expr_mentions_ident(expr: &Expr, ident: &str) -> bool {
+    use syn::visit::Visit;
+    struct Finder<'a> {
+        ident: &'a str,
+        found: bool,
+    }
+    impl<'ast> Visit<'ast> for Finder<'_> {
+        fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+            if node.path.is_ident(self.ident) {
+                self.found = true;
+            }
+            syn::visit::visit_expr_path(self, node);
+        }
+        fn visit_pat_ident(&mut self, node: &'ast syn::PatIdent) {
+            if node.ident == self.ident {
+                self.found = true;
+            }
+            syn::visit::visit_pat_ident(self, node);
+        }
+    }
+    let mut finder = Finder { ident, found: false };
+    finder.visit_expr(expr);
+    finder.found
+}
+
+/// Is the local bound by `local` (a `let` statement) read anywhere in the
+/// statements that follow it? Accounts for shadowing: a later `let` that
+/// re-binds the same name ends the search, since reads after it refer to the
+/// new binding.
+pub(crate) fn local_is_used_later(local: &syn::Local, following: &[syn::Stmt]) -> bool {
+    let Some(name) = pat_ident_name(&local.pat) else {
+        return false;
+    };
+    for stmt in following {
+        if let syn::Stmt::Local(later) = stmt {
+            if pat_ident_name(&later.pat).as_deref() == Some(name.as_str()) {
+                // Shadowed: stop looking; the original binding is dead.
+                return false;
+            }
+            if let Some(init) = &later.init {
+                if expr_mentions_ident(&init.expr, &name) {
+                    return true;
+                }
+            }
+            continue;
+        }
+        if stmt_mentions_ident(stmt, &name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Does `stmt` mention `ident` anywhere (expression or pattern)?
+pub(crate) fn stmt_mentions_ident(stmt: &syn::Stmt, ident: &str) -> bool {
+    use syn::visit::Visit;
+    struct Finder<'a> {
+        ident: &'a str,
+        found: bool,
+    }
+    impl<'ast> Visit<'ast> for Finder<'_> {
+        fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+            if node.path.is_ident(self.ident) {
+                self.found = true;
+            }
+            syn::visit::visit_expr_path(self, node);
+        }
+        fn visit_pat_ident(&mut self, node: &'ast syn::PatIdent) {
+            if node.ident == self.ident {
+                self.found = true;
+            }
+            syn::visit::visit_pat_ident(self, node);
+        }
+    }
+    let mut finder = Finder { ident, found: false };
+    finder.visit_stmt(stmt);
+    finder.found
+}
+
 /// Returns the name of the first parameter whose type is `Env` (or `soroban_sdk::Env`).
 pub fn env_param_name(sig: &Signature) -> Option<String> {
     for arg in &sig.inputs {
