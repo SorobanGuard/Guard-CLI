@@ -26,6 +26,7 @@ pub struct ScanConfig {
     /// process exits `1` when a finding at or above this severity is present.
     /// This does **not** filter findings out of the printed output.
     pub min_severity: Option<String>,
+    pub fail_on_empty: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]

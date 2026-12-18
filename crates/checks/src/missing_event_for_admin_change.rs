@@ -7,7 +7,11 @@ use syn::spanned::Spanned;
 
 
 const CHECK_NAME: &str = "missing-event-for-admin-change";
-const ADMIN_NAMES: &[&str] = &["set_owner", "set_admin", "transfer_ownership", "set_operator"];
+const ADMIN_NAMES: &[&str] = &[
+    "set_owner", "set_admin", "transfer_ownership", "set_operator", "add_admin",
+    "remove_admin", "grant_role", "revoke_role", "set_oracle", "set_fee_recipient",
+    "set_treasury", "clawback", "set_authorized",
+];
 
 pub struct MissingEventForAdminChangeCheck;
 
@@ -50,6 +54,7 @@ impl Check for MissingEventForAdminChangeCheck {
 
 fn is_admin_name(name: &str) -> bool {
     ADMIN_NAMES.iter().any(|&a| name.contains(a))
+        || (name.starts_with("set_") && (name.ends_with("_recipient") || name.ends_with("_operator")))
 }
 
 fn has_storage_write(block: &syn::Block) -> bool {
