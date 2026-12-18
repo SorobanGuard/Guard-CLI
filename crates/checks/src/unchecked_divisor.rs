@@ -2,7 +2,7 @@ use crate::util::contractimpl_functions_excluding_test;
 use crate::{Check, Finding, Severity};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
-use syn::{BinOp, Block, Expr, ExprBinary, ExprIf, File, Ident};
+use syn::{BinOp, Block, Expr, ExprBinary, ExprIf, File, Ident, Item, Lit};
 
 const CHECK_NAME: &str = "unchecked-divisor";
 
@@ -14,12 +14,23 @@ impl Check for UncheckedDivisorCheck {
     }
 
     fn run(&self, file: &File, _source: &str) -> Vec<Finding> {
+        let constants = file.items.iter().filter_map(|item| match item {
+            Item::Const(item) => match &*item.expr {
+                Expr::Lit(expr) => match &expr.lit {
+                    Lit::Int(value) => value.base10_parse::<i128>().ok().map(|number| (item.ident.to_string(), number)),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }).collect::<std::collections::HashMap<_, _>>();
         let mut findings = Vec::new();
         for method in contractimpl_functions_excluding_test(file) {
             let mut expr_visitor = DivisorExprVisitor {
                 findings: Vec::new(),
                 current_function_name: method.sig.ident.to_string(),
                 block: &method.block,
+                constants: &constants,
             };
             visit::visit_block(&mut expr_visitor, &method.block);
             findings.extend(expr_visitor.findings);
@@ -33,6 +44,7 @@ struct DivisorExprVisitor<'a> {
     current_function_name: String,
     /// The enclosing function block, used to check for preceding guards.
     block: &'a Block,
+    constants: &'a std::collections::HashMap<String, i128>,
 }
 
 impl<'ast> Visit<'ast> for DivisorExprVisitor<'ast> {
@@ -43,7 +55,8 @@ impl<'ast> Visit<'ast> for DivisorExprVisitor<'ast> {
 
             // Only report if there is no zero-check guard for this divisor in
             // the enclosing function block.
-            if !block_has_zero_guard(self.block, divisor_ident.as_deref()) {
+            let known_nonzero = divisor_ident.as_deref().and_then(|name| self.constants.get(name)).is_some_and(|value| *value != 0);
+            if !known_nonzero && !block_has_zero_guard(self.block, divisor_ident.as_deref()) {
                 let description =
                     "Divisor is not validated to be non-zero; division by zero will panic"
                         .to_string();

@@ -219,6 +219,8 @@ fn is_privileged_name(name: &str) -> bool {
 }
 
 impl<'ast> Visit<'ast> for AuthGateScan {
+    fn visit_expr_closure(&mut self, _i: &'ast syn::ExprClosure) {}
+
     fn visit_expr_method_call(&mut self, i: &'ast ExprMethodCall) {
         let m = i.method.to_string();
         if matches!(m.as_str(), "require_auth" | "require_auth_for_args")

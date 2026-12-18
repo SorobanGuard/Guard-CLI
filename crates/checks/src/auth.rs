@@ -125,6 +125,8 @@ impl FuncBodyScan {
 }
 
 impl<'ast> Visit<'ast> for FuncBodyScan {
+    fn visit_expr_closure(&mut self, _i: &'ast syn::ExprClosure) {}
+
     fn visit_stmt(&mut self, stmt: &'ast Stmt) {
         if let Stmt::Local(local) = stmt {
             if let (Some(name), Some(_init)) = (address_local_binding(&local.pat), &local.init) {
