@@ -35,6 +35,9 @@ pub mod unprotected_contract_deployment;
 pub mod unprotected_token_mint;
 pub mod unprotected_upgrade;
 pub mod util;
+pub mod unused_contracterror_variant;
+pub mod share_price_manipulation;
+pub mod oracle_price_without_staleness_check;
 
 pub use admin::UnprotectedAdminCheck;
 pub use annotations::MissingContractAnnotationCheck;
@@ -70,6 +73,9 @@ pub use uninitialized_storage_read::UninitializedStorageReadCheck;
 pub use unprotected_contract_deployment::UnprotectedContractDeploymentCheck;
 pub use unprotected_token_mint::UnprotectedTokenMintCheck;
 pub use unprotected_upgrade::UnprotectedUpgradeCheck;
+pub use unused_contracterror_variant::UnusedContractErrorVariantCheck;
+pub use share_price_manipulation::SharePriceManipulationCheck;
+pub use oracle_price_without_staleness_check::OraclePriceWithoutStalenessCheck;
 
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -230,6 +236,9 @@ fn all_checks_base() -> Vec<Box<dyn Check + Send + Sync>> {
         Box::new(ReentrancyRiskCheck),
         Box::new(MissingEventForAdminChangeCheck),
         Box::new(MissingInputLengthBoundCheck),
+        Box::new(UnusedContractErrorVariantCheck),
+        Box::new(SharePriceManipulationCheck),
+        Box::new(OraclePriceWithoutStalenessCheck),
     ]
 }
 
@@ -352,6 +361,9 @@ mod finding_tests {
         include_str!("../../../test-contracts/vec-growth-vulnerable/src/lib.rs"),
         include_str!("../../../test-contracts/xc-input-vulnerable/src/lib.rs"),
         include_str!("../../../test-contracts/zero-address-vulnerable/src/lib.rs"),
+        include_str!("../../../test-contracts/unused-contracterror-variant-vulnerable/src/lib.rs"),
+        include_str!("../../../test-contracts/share-price-manipulation-vulnerable/src/lib.rs"),
+        include_str!("../../../test-contracts/oracle-price-without-staleness-check-vulnerable/src/lib.rs"),
     ];
 
     #[test]
