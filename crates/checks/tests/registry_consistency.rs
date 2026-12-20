@@ -4,6 +4,7 @@
 //! new checks; this test makes them mandatory. Failures list every missing item.
 
 use soroban_guard_checks::default_checks;
+use soroban_guard_checks::explain::{explain_sections, REQUIRED_SECTIONS};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -140,6 +141,31 @@ fn every_registered_check_is_documented_exercised_and_has_fixtures() {
     assert!(
         missing.is_empty(),
         "{} registry consistency problem(s):\n  - {}",
+        missing.len(),
+        missing.join("\n  - ")
+    );
+}
+
+#[test]
+fn every_registered_check_has_all_explain_sections() {
+    let mut missing = Vec::new();
+
+    for check in default_checks() {
+        let name = check.name();
+        let sections = explain_sections(name);
+        for required in REQUIRED_SECTIONS {
+            let present = sections
+                .iter()
+                .any(|s| s.heading.eq_ignore_ascii_case(required) && !s.body.trim().is_empty());
+            if !present {
+                missing.push(format!("{name}: missing `{required}` section"));
+            }
+        }
+    }
+
+    assert!(
+        missing.is_empty(),
+        "{} explain documentation problem(s):\n  - {}",
         missing.len(),
         missing.join("\n  - ")
     );

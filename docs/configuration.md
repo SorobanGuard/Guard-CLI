@@ -49,7 +49,46 @@ disabled = ["unsafe-randomness", "reentrancy"]
 # `unprotected-upgrade`, `unprotected-token-mint`, and
 # `unprotected-contract-deployment`.
 extra = ["drain", "sweep", "rescue_funds"]
+
+# User-defined house rules. Each `[[rules.forbid]]` entry is evaluated with the
+# same visitor infrastructure as the built-in checks and reported as
+# `check_name = "custom/<id>"`.
+[[rules.forbid]]
+id = "no-prng"                 # required; must be unique across all rules
+severity = "high"              # required; one of "high", "medium", "low"
+method = "prng"                # method name to forbid; or use `path` instead
+message = "env.prng() is banned in this repo"
+paths = ["src/lottery.rs"]     # optional globs; rule only applies to matching files
+
+[[rules.forbid]]
+id = "no-hashmap"
+severity = "medium"
+path = "std::collections::HashMap"   # path prefix to forbid; or use `method`
+message = "use soroban_sdk::Map instead of HashMap"
+receiver = "env"               # optional; only match when the receiver text is `env`
 ```
+
+### Custom forbid rules
+
+`[[rules.forbid]]` is deliberately tiny: a rule matches either a method name
+(`method`) or a path prefix (`path`), optionally narrowed by a receiver text
+(`receiver`) and by file globs (`paths`). Anything richer belongs in a real
+check.
+
+- Findings are reported with `check_name = "custom/<id>"`, e.g.
+  `custom/no-prng`, and participate in `--fail-on` / `[scan] min_severity`
+  like any other finding.
+- They can be suppressed inline with
+  `// soroban-guard: allow(custom/no-prng)`.
+- `id`, `severity`, `message`, and exactly one of `method` or `path` are
+  required. Setting both `method` and `path`, or neither, is a config error.
+- `id` must be unique; duplicate ids, an invalid `severity`, or an unknown key
+  inside a `[[rules.forbid]]` entry make the config malformed — the scan exits
+  `2` naming the offending rule and key.
+- `paths` entries are globs matched against the file path relative to the
+  directory the config was found in; an empty or absent `paths` applies the
+  rule to every scanned file.
+=======
 
 ## Field reference
 
@@ -59,6 +98,13 @@ extra = ["drain", "sweep", "rescue_funds"]
 | `[scan] min_severity` | `"high"` \| `"medium"` \| `"low"` | unset | Same as `--fail-on`: exit `1` when a finding at or above this severity is present. |
 | `[checks] disabled` | list of strings | `[]` | Check names to skip, merged with any `--disable-check` flags. Unknown names cause the scan to exit `2`. |
 | `[checks.sensitive_names] extra` | list of strings | `[]` | Additional function-name patterns treated as privileged/admin-like, appended to the built-in list used **only** by `unprotected-admin`. Other checks (`missing-zero-address-check`, `unprotected-upgrade`, `unprotected-token-mint`, `unprotected-contract-deployment`) maintain their own separate hardcoded lists and are not affected by this option. |
+| `[[rules.forbid]] id` | string | required | Unique rule identifier. Findings are reported as `custom/<id>` and suppressed with `// soroban-guard: allow(custom/<id>)`. |
+| `[[rules.forbid]] severity` | `"high"` \| `"medium"` \| `"low"` | required | Severity of the finding produced by this rule. |
+| `[[rules.forbid]] method` | string | unset | Method name to forbid. Exactly one of `method` or `path` must be set. |
+| `[[rules.forbid]] path` | string | unset | Path prefix to forbid. Exactly one of `method` or `path` must be set. |
+| `[[rules.forbid]] message` | string | required | Message shown on the finding. |
+| `[[rules.forbid]] paths` | list of globs | `[]` | Optional file globs (relative to the config's directory) the rule applies to. Empty means every scanned file. |
+| `[[rules.forbid]] receiver` | string | unset | Optional receiver text the match must have (e.g. `env`). |
 
 ## Example
 
@@ -95,3 +141,25 @@ min_severity = "medium"
 soroban-guard scan            # scans contracts/token
 soroban-guard scan other/dir  # the argument wins over [scan] path
 ```
+
+A repository that bans `env.prng()` in its lottery contract and
+`std::collections::HashMap` everywhere:
+
+```toml
+[[rules.forbid]]
+id = "no-prng"
+severity = "high"
+method = "prng"
+message = "env.prng() is banned in this repo"
+paths = ["src/lottery.rs"]
+
+[[rules.forbid]]
+id = "no-hashmap"
+severity = "medium"
+path = "std::collections::HashMap"
+message = "use soroban_sdk::Map instead of HashMap"
+```
+
+Findings from these rules appear as `custom/no-prng` and `custom/no-hashmap`,
+and can be waived at a call site with
+`// soroban-guard: allow(custom/no-prng)`.

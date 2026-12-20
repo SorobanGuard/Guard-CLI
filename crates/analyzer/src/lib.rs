@@ -614,6 +614,171 @@ pub struct FileScanResult {
     pub findings: Vec<Finding>,
 }
 
+/// A file that was deliberately not scanned, with the reason why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedFile {
+    /// Path of the skipped file, relative to the scan root (or the bare file name
+    /// when the root is itself a file), with `/` separators.
+    pub path: String,
+    /// Human-readable reason the file was skipped.
+    pub reason: String,
+}
+
+/// A file that could not be parsed, so none of its checks ran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParseFailure {
+    /// Path of the unparsable file, relative to the scan root (or the bare file name
+    /// when the root is itself a file), with `/` separators.
+    pub path: String,
+    /// The parser's error message.
+    pub message: String,
+}
+
+/// Everything a scan observed besides findings: files that were skipped, files that
+/// failed to parse, and checks that panicked. Used by report formats (SARIF) to
+/// surface a partial scan instead of presenting it as a clean one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanDiagnostics {
+    /// Files omitted because they carry a generated-file header.
+    pub skipped: Vec<SkippedFile>,
+    /// Files that failed to parse.
+    pub parse_failures: Vec<ParseFailure>,
+    /// Checks that panicked while running.
+    pub check_panics: Vec<CheckPanic>,
+}
+
+impl ScanDiagnostics {
+    /// Whether the scan was incomplete in any way.
+    pub fn is_degraded(&self) -> bool {
+        !self.skipped.is_empty() || !self.parse_failures.is_empty() || !self.check_panics.is_empty()
+    }
+}
+
+/// The outcome of a scan: findings plus the diagnostics needed to tell a partial
+/// scan from a clean one.
+#[derive(Debug, Clone, Default)]
+pub struct ScanOutcome {
+    pub findings: Vec<Finding>,
+    pub files_scanned: usize,
+    pub files_skipped: usize,
+    pub diagnostics: ScanDiagnostics,
+}
+
+/// The outcome of a scan that groups findings per source file.
+#[derive(Debug, Clone, Default)]
+pub struct FileScanOutcome {
+    pub results: Vec<FileScanResult>,
+    pub files_scanned: usize,
+    pub files_skipped: usize,
+    pub diagnostics: ScanDiagnostics,
+}
+
+/// The reason recorded for a generated-file skip.
+const GENERATED_SKIP_REASON: &str = "file carries a generated-file header";
+
+/// Split a `ScanError` (possibly a `ScanError::Multiple`) into the parse failures and
+/// check panics it carries, labelling paths relative to `root`. Any other variant is
+/// returned as an error, since it is a real scan failure rather than a diagnostic.
+fn split_scan_errors(
+    err: &ScanError,
+    root: &Path,
+) -> Result<(Vec<ParseFailure>, Vec<CheckPanic>), &ScanError> {
+    fn collect<'a>(
+        err: &'a ScanError,
+        root: &Path,
+        parse_failures: &mut Vec<ParseFailure>,
+        check_panics: &mut Vec<CheckPanic>,
+    ) -> Result<(), &'a ScanError> {
+        match err {
+            ScanError::Multiple(inner) => {
+                inner
+                    .iter()
+                    .try_for_each(|e| collect(e, root, parse_failures, check_panics))
+            }
+            ScanError::Parse { path, message } => {
+                parse_failures.push(ParseFailure {
+                    path: file_label(path, root),
+                    message: message.clone(),
+                });
+                Ok(())
+            }
+            ScanError::CheckPanic {
+                check,
+                path,
+                message,
+            } => {
+                check_panics.push(CheckPanic {
+                    check: check.clone(),
+                    path: PathBuf::from(file_label(path, root)),
+                    message: message.clone(),
+                });
+                Ok(())
+            }
+            other => Err(other),
+        }
+    }
+
+    let mut parse_failures = Vec::new();
+    let mut check_panics = Vec::new();
+    collect(err, root, &mut parse_failures, &mut check_panics)?;
+    Ok((parse_failures, check_panics))
+}
+
+/// Sort diagnostics deterministically so reports don't depend on rayon's scheduling.
+fn sort_diagnostics(diagnostics: &mut ScanDiagnostics) {
+    diagnostics.skipped.sort_by(|a, b| a.path.cmp(&b.path));
+    diagnostics
+        .parse_failures
+        .sort_by(|a, b| a.path.cmp(&b.path));
+    diagnostics.check_panics.sort_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then_with(|| a.check.cmp(&b.check))
+            .then_with(|| a.message.cmp(&b.message))
+    });
+}
+
+/// Collect the paths of generated files skipped under `root`, in walk order.
+fn collect_generated_skips(
+    root: &Path,
+    excludes: &[String],
+    includes: &[String],
+) -> Result<Vec<SkippedFile>, ScanError> {
+    let exclude_patterns = compile_globs(excludes)?;
+    let include_patterns = compile_globs(includes)?;
+    if root.is_file() {
+        return Ok(Vec::new());
+    }
+    let mut skipped = Vec::new();
+    for entry in WalkDir::new(root).follow_links(false).into_iter() {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        let file_type = entry.file_type();
+        if !file_type.is_file() && !(file_type.is_symlink() && path.is_file()) {
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        if is_ignored_path(path) {
+            continue;
+        }
+        let label = path.strip_prefix(root).unwrap_or(path);
+        if let Ok(PathVerdict::GeneratedSkip) =
+            classify_rust_path(path, label, &exclude_patterns, &include_patterns)
+        {
+            skipped.push(SkippedFile {
+                path: file_label(path, root),
+                reason: GENERATED_SKIP_REASON.to_string(),
+            });
+        }
+    }
+    Ok(skipped)
+}
+
 /// Recursively scan `.rs` files under `root` and aggregate findings from every default check.
 ///
 /// `root` may be a directory **or a single `.rs` file**. When a file path is given it is scanned
@@ -658,6 +823,114 @@ pub fn scan_directory(
     });
     dedup_findings(&mut findings);
     Ok((findings, files_scanned, files_skipped, check_panics))
+}
+
+/// Like [`scan_directory`], but returns a [`ScanOutcome`] that also carries the
+/// diagnostics (skipped generated files, parse failures, check panics) needed to
+/// report a partial scan. The error/exit-code behaviour is unchanged: a parse
+/// failure still returns `Err`, and the diagnostics are only available on success.
+pub fn scan_directory_with_diagnostics(
+    root: &Path,
+    excludes: &[String],
+    includes: &[String],
+) -> Result<ScanOutcome, ScanError> {
+    let root = canonicalize_root(root)?;
+    let checks = default_checks();
+    let (paths, files_skipped) = collect_rust_paths(&root, excludes, includes)?;
+    let files_scanned = paths.len();
+
+    let (collected, panics): (Vec<Vec<Finding>>, Vec<Vec<ScanError>>) = collect_scan_results(
+        paths
+            .par_iter()
+            .map(|path| run_checks_for_file(path, &root, &checks))
+            .collect(),
+    )?
+    .into_iter()
+    .unzip();
+
+    let mut findings: Vec<Finding> = collected.into_iter().flatten().collect();
+    let check_panics: Vec<ScanError> = panics.into_iter().flatten().collect();
+
+    findings.sort_by(|a, b| {
+        a.file_path
+            .cmp(&b.file_path)
+            .then_with(|| a.line.cmp(&b.line))
+    });
+    dedup_findings(&mut findings);
+
+    let mut diagnostics = ScanDiagnostics {
+        skipped: collect_generated_skips(&root, excludes, includes)?,
+        parse_failures: Vec::new(),
+        check_panics: Vec::new(),
+    };
+    for err in &check_panics {
+        let (mut parse_failures, mut panics) = split_scan_errors(err, &root)?;
+        diagnostics.parse_failures.append(&mut parse_failures);
+        diagnostics.check_panics.append(&mut panics);
+    }
+    sort_diagnostics(&mut diagnostics);
+
+    Ok(ScanOutcome {
+        findings,
+        files_scanned,
+        files_skipped,
+        diagnostics,
+    })
+}
+
+/// Like [`scan_directory_with_checks`], but returns a [`FileScanOutcome`] that also
+/// carries the diagnostics (skipped generated files, parse failures, check panics).
+pub fn scan_directory_with_checks_and_diagnostics(
+    root: &Path,
+    excludes: &[String],
+    includes: &[String],
+    checks: &[Box<dyn Check + Send + Sync>],
+) -> Result<FileScanOutcome, ScanError> {
+    let root = canonicalize_root(root)?;
+    let (paths, files_skipped) = collect_rust_paths(&root, excludes, includes)?;
+    let files_scanned = paths.len();
+
+    let per_file = paths
+        .par_iter()
+        .map(|path| {
+            let (findings, check_panics) = run_checks_for_file(path, &root, checks)?;
+            let file_label = file_label(path, &root);
+            Ok((
+                FileScanResult {
+                    file_path: file_label,
+                    findings,
+                },
+                check_panics,
+            ))
+        })
+        .collect::<Result<Vec<_>, ScanError>>()?;
+
+    let mut results: Vec<FileScanResult> = per_file.iter().map(|(r, _)| r.clone()).collect();
+    results.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+
+    let check_panics: Vec<ScanError> = per_file
+        .into_iter()
+        .flat_map(|(_, panics)| panics)
+        .collect();
+
+    let mut diagnostics = ScanDiagnostics {
+        skipped: collect_generated_skips(&root, excludes, includes)?,
+        parse_failures: Vec::new(),
+        check_panics: Vec::new(),
+    };
+    for err in &check_panics {
+        let (mut parse_failures, mut panics) = split_scan_errors(err, &root)?;
+        diagnostics.parse_failures.append(&mut parse_failures);
+        diagnostics.check_panics.append(&mut panics);
+    }
+    sort_diagnostics(&mut diagnostics);
+
+    Ok(FileScanOutcome {
+        results,
+        files_scanned,
+        files_skipped,
+        diagnostics,
+    })
 }
 
 /// Like [`scan_directory`] but runs `checks` instead of [`default_checks`].
@@ -814,6 +1087,80 @@ pub fn scan_files(
     dedup_findings(&mut findings);
 
     Ok((findings, files_scanned, files_skipped, check_panics))
+}
+
+/// Like [`scan_files`], but returns a [`ScanOutcome`] that also carries the
+/// diagnostics (skipped generated files, parse failures, check panics).
+pub fn scan_files_with_diagnostics(
+    paths: &[PathBuf],
+    root: &Path,
+    excludes: &[String],
+    includes: &[String],
+) -> Result<ScanOutcome, ScanError> {
+    let root = canonicalize_root(root)?;
+    let exclude_patterns = compile_globs(excludes)?;
+    let include_patterns = compile_globs(includes)?;
+
+    let mut selected = Vec::new();
+    let mut skipped = Vec::new();
+    for path in paths {
+        if is_ignored_path(path.strip_prefix(&root).unwrap_or(path)) {
+            continue;
+        }
+        let path_canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let label = path_canon.strip_prefix(&root).unwrap_or(&path_canon);
+        match classify_rust_path(&path_canon, label, &exclude_patterns, &include_patterns) {
+            Ok(PathVerdict::Scan) => selected.push(path_canon),
+            Ok(PathVerdict::GeneratedSkip) => skipped.push(SkippedFile {
+                path: file_label(&path_canon, &root),
+                reason: GENERATED_SKIP_REASON.to_string(),
+            }),
+            Ok(PathVerdict::Reject) => {}
+            Err(e) => warn_skipping_unreadable(&path_canon, e),
+        }
+    }
+
+    let files_skipped = skipped.len();
+    let files_scanned = selected.len();
+    let checks = default_checks();
+
+    let (collected, panics): (Vec<Vec<Finding>>, Vec<Vec<ScanError>>) = collect_scan_results(
+        selected
+            .par_iter()
+            .map(|path| run_checks_for_file(path, &root, &checks))
+            .collect(),
+    )?
+    .into_iter()
+    .unzip();
+
+    let mut findings: Vec<Finding> = collected.into_iter().flatten().collect();
+    let check_panics: Vec<ScanError> = panics.into_iter().flatten().collect();
+
+    findings.sort_by(|a, b| {
+        a.file_path
+            .cmp(&b.file_path)
+            .then_with(|| a.line.cmp(&b.line))
+    });
+    dedup_findings(&mut findings);
+
+    let mut diagnostics = ScanDiagnostics {
+        skipped,
+        parse_failures: Vec::new(),
+        check_panics: Vec::new(),
+    };
+    for err in &check_panics {
+        let (mut parse_failures, mut panics) = split_scan_errors(err, &root)?;
+        diagnostics.parse_failures.append(&mut parse_failures);
+        diagnostics.check_panics.append(&mut panics);
+    }
+    sort_diagnostics(&mut diagnostics);
+
+    Ok(ScanOutcome {
+        findings,
+        files_scanned,
+        files_skipped,
+        diagnostics,
+    })
 }
 
 #[cfg(test)]
@@ -1376,6 +1723,78 @@ mod tests {
                 other => panic!("expected ScanError::Multiple, got {other:?}"),
             }
         }
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Issue #1169: a tree with one unparsable file and one generated file must
+    /// surface the generated file as a skipped diagnostic, and the parse failure
+    /// must remain a hard error (exit-code behaviour unchanged).
+    #[test]
+    fn diagnostics_report_generated_skip_and_parse_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "soroban-guard-diagnostics-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/ok.rs"), "pub fn f() {}\n").unwrap();
+        fs::write(
+            root.join("src/generated.rs"),
+            "// @generated\npub fn generated() {}\n",
+        )
+        .unwrap();
+
+        // Clean tree: the generated file is reported as skipped.
+        let outcome = scan_directory_with_diagnostics(&root, &[], &[]).unwrap();
+        assert_eq!(outcome.files_scanned, 1);
+        assert_eq!(outcome.files_skipped, 1);
+        assert_eq!(outcome.diagnostics.skipped.len(), 1);
+        assert_eq!(outcome.diagnostics.skipped[0].path, "src/generated.rs");
+        assert!(outcome.diagnostics.parse_failures.is_empty());
+        assert!(outcome.diagnostics.check_panics.is_empty());
+        assert!(outcome.diagnostics.is_degraded());
+
+        // Add an unparsable file: the scan still fails with the parse error.
+        fs::write(root.join("src/broken.rs"), "pub fn broken( {{{").unwrap();
+        let err = scan_directory_with_diagnostics(&root, &[], &[]).unwrap_err();
+        let (parse_failures, panics) = split_scan_errors(&err, &root).unwrap();
+        assert_eq!(parse_failures.len(), 1);
+        assert_eq!(parse_failures[0].path, "src/broken.rs");
+        assert!(panics.is_empty());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Issue #1169: check panics are surfaced as diagnostics alongside findings.
+    #[test]
+    fn diagnostics_report_check_panics() {
+        let root = std::env::temp_dir().join(format!(
+            "soroban-guard-diagnostics-panic-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+
+        let checks: Vec<Box<dyn soroban_guard_checks::Check + Send + Sync>> =
+            vec![Box::new(PanickingCheck), Box::new(OkCheck)];
+        let outcome =
+            scan_directory_with_checks_and_diagnostics(&root, &[], &[], &checks).unwrap();
+
+        assert_eq!(outcome.diagnostics.check_panics.len(), 1);
+        assert_eq!(outcome.diagnostics.check_panics[0].check, "panic-check");
+        assert_eq!(
+            outcome.diagnostics.check_panics[0].path,
+            PathBuf::from("src/lib.rs")
+        );
+        assert!(outcome.diagnostics.is_degraded());
 
         fs::remove_dir_all(root).unwrap();
     }

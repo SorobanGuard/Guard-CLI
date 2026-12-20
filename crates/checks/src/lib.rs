@@ -35,6 +35,7 @@ pub mod unprotected_contract_deployment;
 pub mod unprotected_token_mint;
 pub mod unprotected_upgrade;
 pub mod util;
+pub mod custom_forbid;
 
 pub use admin::UnprotectedAdminCheck;
 pub use annotations::MissingContractAnnotationCheck;
@@ -70,6 +71,7 @@ pub use uninitialized_storage_read::UninitializedStorageReadCheck;
 pub use unprotected_contract_deployment::UnprotectedContractDeploymentCheck;
 pub use unprotected_token_mint::UnprotectedTokenMintCheck;
 pub use unprotected_upgrade::UnprotectedUpgradeCheck;
+pub use custom_forbid::{CustomForbidCheck, ForbidRule};
 
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -261,7 +263,7 @@ pub fn default_checks() -> Vec<Box<dyn Check + Send + Sync>> {
 
 #[cfg(test)]
 mod registry_tests {
-    use super::{default_checks, default_checks_with_config};
+    use super::{default_checks, default_checks_with_config, default_checks_with_config_and_rules, ForbidRule};
 
     #[test]
     fn default_and_configured_check_lists_share_same_names() {
@@ -272,6 +274,39 @@ mod registry_tests {
             .collect();
 
         assert_eq!(default_names, configured_names);
+    }
+
+    #[test]
+    fn custom_forbid_checks_are_appended_with_prefixed_names() {
+        let rules = vec![ForbidRule {
+            id: "no-prng".into(),
+            severity: super::Severity::High,
+            method: Some("prng".into()),
+            path: None,
+            receiver: None,
+            message: "env.prng() is banned in this repo".into(),
+            paths: vec!["src/lottery.rs".into()],
+        }];
+        let checks = default_checks_with_config_and_rules(&[], &[], &rules);
+        let names: Vec<_> = checks.iter().map(|c| c.name().to_string()).collect();
+        assert!(names.contains(&"custom/no-prng".to_string()));
+        assert_eq!(names.len(), default_checks().len() + 1);
+    }
+
+    #[test]
+    fn custom_forbid_checks_respect_disabled_list() {
+        let rules = vec![ForbidRule {
+            id: "no-prng".into(),
+            severity: super::Severity::High,
+            method: Some("prng".into()),
+            path: None,
+            receiver: None,
+            message: "banned".into(),
+            paths: vec![],
+        }];
+        let checks = default_checks_with_config_and_rules(&["custom/no-prng".to_string()], &[], &rules);
+        let names: Vec<_> = checks.iter().map(|c| c.name().to_string()).collect();
+        assert!(!names.contains(&"custom/no-prng".to_string()));
     }
 
     #[test]
@@ -304,6 +339,27 @@ pub fn default_checks_with_config(
         }
     }
     checks.retain(|c| !disabled.contains(&c.name().to_string()));
+    ensure_unique_check_names(&checks);
+    checks
+}
+
+/// Like [`default_checks_with_config`] but additionally appends one
+/// [`CustomForbidCheck`] per user-defined `[[rules.forbid]]` entry.
+///
+/// Custom checks are reported as `custom/<id>` and can be suppressed with
+/// `// soroban-guard: allow(custom/<id>)`. They are also subject to `disabled`.
+pub fn default_checks_with_config_and_rules(
+    disabled: &[String],
+    extra_sensitive_names: &[String],
+    forbid_rules: &[ForbidRule],
+) -> Vec<Box<dyn Check + Send + Sync>> {
+    let mut checks = default_checks_with_config(disabled, extra_sensitive_names);
+    for rule in forbid_rules {
+        let check = CustomForbidCheck::new(rule.clone());
+        if !disabled.contains(&check.name().to_string()) {
+            checks.push(Box::new(check));
+        }
+    }
     ensure_unique_check_names(&checks);
     checks
 }
@@ -370,6 +426,37 @@ mod finding_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn custom_forbid_findings_are_suppressible() {
+        use super::{default_checks_with_config_and_rules, ForbidRule, Severity};
+        use crate::annotations::is_suppressed;
+
+        let source = r#"
+            pub fn f(env: &Env) {
+                // soroban-guard: allow(custom/no-prng)
+                let x = env.prng();
+            }
+        "#;
+        let file = parse_file(source).expect("source should parse");
+        let rules = vec![ForbidRule {
+            id: "no-prng".into(),
+            severity: Severity::High,
+            method: Some("prng".into()),
+            path: None,
+            receiver: None,
+            message: "env.prng() is banned".into(),
+            paths: vec![],
+        }];
+        let checks = default_checks_with_config_and_rules(&[], &[], &rules);
+        let custom = checks
+            .iter()
+            .find(|c| c.name() == "custom/no-prng")
+            .expect("custom check should be registered");
+        let findings = custom.run(&file, source);
+        assert_eq!(findings.len(), 1);
+        assert!(is_suppressed(source, findings[0].line, &findings[0].check_name));
     }
 
     #[test]

@@ -19,11 +19,41 @@ In an `impl` block marked with `#[contractimpl]` or `#[soroban_sdk::contractimpl
 
 Contract state updates should be gated. This rule recognizes both `env.require_auth()` and `env.require_auth_for_args(…)` as valid auth gates.
 
-**Limitations**
+**Vulnerable example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn set_value(env: Env, value: u32) {
+		// Finding: storage write with no require_auth() call.
+		env.storage().instance().set(&symbol_short!("value"), &value);
+	}
+}
+```
+
+**Safe example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn set_value(env: Env, value: u32) {
+		env.require_auth();
+		env.storage().instance().set(&symbol_short!("value"), &value);
+	}
+}
+```
+
+**How to fix**
+
+Call `env.require_auth()` (or `env.require_auth_for_args(...)` for argument-scoped auth) before mutating storage in every state-changing entrypoint.
+
+**Known limitations**
 
 - Only the `Env` binding named `env` counts.
 - Static analysis cannot see auth hidden in helpers.
 - `extend_ttl`/`bump` are not treated as storage mutations: extending a ledger entry's TTL does not change the stored value, cannot move funds, and cannot escalate privilege, so it is not a write this check cares about.
+
+**Docs URL:** `docs/checks.md#missing-require-auth-high`
 
 **Fixture:** `test-contracts/vulnerable/`, `test-contracts/safe/`
 
@@ -41,11 +71,7 @@ In a `#[contractimpl]` method, a storage mutation through `env.storage()` (`set`
 
 Authorization should happen before state mutation. If a contract writes to storage before requiring auth, an attacker may influence state changes without being authorized.
 
-**Limitations**
-
-- `extend_ttl`/`bump` are not treated as storage mutations for this check: extending a ledger entry's TTL is a deliberately permissionless operation in Soroban (anyone paying the rent may keep an entry alive) and does not change the stored value, so ordering it before `require_auth()` is not a finding.
-
-**Example**
+**Vulnerable example**
 
 ```rust
 #[contractimpl]
@@ -54,7 +80,14 @@ impl Contract {
 		env.storage().instance().set(&symbol_short!("value"), &value);
 		env.require_auth(); // Finding: authorization follows the write.
 	}
+}
+```
 
+**Safe example**
+
+```rust
+#[contractimpl]
+impl Contract {
 	pub fn update_safely(env: Env, value: u32) {
 		env.require_auth();
 		env.storage().instance().set(&symbol_short!("value"), &value);
@@ -62,11 +95,18 @@ impl Contract {
 }
 ```
 
-**Limitations**
+**How to fix**
 
+Move the `require_auth()` / `require_auth_for_args()` call to the top of the method, before any storage mutation.
+
+**Known limitations**
+
+- `extend_ttl`/`bump` are not treated as storage mutations for this check: extending a ledger entry's TTL is a deliberately permissionless operation in Soroban (anyone paying the rent may keep an entry alive) and does not change the stored value, so ordering it before `require_auth()` is not a finding.
 - Only the `Env` binding named `env` or the explicit environment parameter name is recognized.
 - Static analysis cannot see auth enforced inside helper functions or via dataflow beyond the method body.
 - The check compares the first storage write with the first auth call in source order; complex branching may produce a finding even when every runtime path authorizes before writing.
+
+**Docs URL:** `docs/checks.md#auth-after-storage-write-high`
 
 **Fixture:** `test-contracts/auth-order-vulnerable/`, `test-contracts/auth-order-safe/`
 
@@ -95,10 +135,39 @@ Inside `#[contractimpl]` methods:
 
 Wrapping arithmetic on `i128` / `u128` amounts can silently overflow. Prefer `checked_*` or `saturating_*` for token math.
 
-**Limitations**
+**Vulnerable example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn add_balance(env: Env, balance: i128, amount: i128) -> i128 {
+		// Finding: unchecked addition on amount-like operands.
+		balance + amount
+	}
+}
+```
+
+**Safe example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn add_balance(env: Env, balance: i128, amount: i128) -> i128 {
+		balance.checked_add(amount).expect("overflow")
+	}
+}
+```
+
+**How to fix**
+
+Use `checked_*` (and handle the `None` case) or `saturating_*` arithmetic for token and balance math instead of `+`, `-`, `*`, `+=`, `-=`, `*=`.
+
+**Known limitations**
 
 - Heuristic is purely name-based; review context before acting on Low findings.
 - Does not analyze types; it is syntactic.
+
+**Docs URL:** `docs/checks.md#unchecked-arithmetic-high--medium--low`
 
 **Fixture:** `test-contracts/arithmetic-vulnerable/`, `test-contracts/arithmetic-safe/`
 
@@ -120,11 +189,41 @@ Names like `set_owner` strongly suggest privilege; without any auth call the sca
 
 `SENSITIVE_NAMES` in `crates/checks/src/admin.rs` includes `migrate` and `upgrade`, which the dedicated [`unprotected-upgrade`](#unprotected-upgrade-high) check also covers. The overlap is **intentional**: `unprotected-admin` is the broad "privileged entrypoint" net keyed on an exact name match, while `unprotected-upgrade` is narrower and adds upgrade-specific reasoning — it matches on substring (e.g. `set_wasm_hash`, `replace_wasm_v2`) and verifies that the auth call precedes the WASM swap. An unprotected `pub fn upgrade(...)` or `pub fn migrate(...)` is therefore reported by both checks: same root cause, two angles. Adding a `require_auth` / `require_auth_for_args` call clears both findings at once.
 
-**Limitations**
+**Vulnerable example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn set_owner(env: Env, new_owner: Address) {
+		// Finding: sensitive entrypoint with no require_auth().
+		env.storage().instance().set(&symbol_short!("owner"), &new_owner);
+	}
+}
+```
+
+**Safe example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn set_owner(env: Env, new_owner: Address) {
+		env.require_auth();
+		env.storage().instance().set(&symbol_short!("owner"), &new_owner);
+	}
+}
+```
+
+**How to fix**
+
+Add a `require_auth()` / `require_auth_for_args()` call (on the current admin or owner) at the start of the sensitive entrypoint.
+
+**Known limitations**
 
 - Name allowlist only; extend the list as your org sees fit.
 - Any `require_auth` / `require_auth_for_args` anywhere in the body clears the finding (no dataflow).
 - `migrate` / `upgrade` findings are also reported by [`unprotected-upgrade`](#unprotected-upgrade-high) (see above).
+
+**Docs URL:** `docs/checks.md#unprotected-admin-high`
 
 **Fixture:** `test-contracts/admin-vulnerable/`, `test-contracts/admin-safe/`
 
@@ -144,10 +243,43 @@ Names like `set_owner` strongly suggest privilege; without any auth call the sca
 - Temporary data expires with TTL; it is easy to misuse for long-lived balances or ownership.
 - Caller-derived symbol strings are easier to enumerate or collide than fixed `symbol_short!` keys.
 
-**Limitations**
+**Vulnerable example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn store(env: Env, name: Symbol, value: u32) {
+		// Finding: temporary storage used for long-lived data.
+		env.storage().temporary().set(&name, &value);
+		// Finding: dynamic Symbol::new key derived from a parameter.
+		let key = Symbol::new(&env, &name.to_string());
+		env.storage().persistent().set(&key, &value);
+	}
+}
+```
+
+**Safe example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn store(env: Env, value: u32) {
+		let key = symbol_short!("value");
+		env.storage().persistent().set(&key, &value);
+	}
+}
+```
+
+**How to fix**
+
+Use `persistent()` or `instance()` storage for data that must outlive a short TTL, and use fixed `symbol_short!("...")` keys (or `Symbol::new` with a string literal) instead of caller-derived keys.
+
+**Known limitations**
 
 - Does not analyze `symbol_short!(...)` macros beyond normal parsing.
 - `Symbol::new` with a `const` or macro-expanded literal may still be flagged if it is not a `syn::Lit::Str`.
+
+**Docs URL:** `docs/checks.md#unsafe-storage-patterns-medium`
 
 **Fixture:** `test-contracts/storage-vulnerable/`, `test-contracts/storage-safe/`
 
@@ -165,10 +297,45 @@ Files that contain `#[contract]` or `#[contractimpl]` and also import from `std`
 
 Soroban contracts compile to WASM with `#![no_std]`. Importing from `std` causes a compile error for WASM targets and indicates that the contract cannot be deployed as-is.
 
-**Limitations**
+**Vulnerable example**
+
+```rust
+use std::collections::HashMap;
+
+#[contract]
+pub struct Contract;
+
+#[contractimpl]
+impl Contract {
+	pub fn noop(env: Env) {}
+}
+```
+
+**Safe example**
+
+```rust
+#![no_std]
+use soroban_sdk::{contract, contractimpl, Env};
+
+#[contract]
+pub struct Contract;
+
+#[contractimpl]
+impl Contract {
+	pub fn noop(env: Env) {}
+}
+```
+
+**How to fix**
+
+Remove `use std::...` imports from contract files and use `soroban_sdk` / `core` equivalents so the crate builds for the `wasm32` target.
+
+**Known limitations**
 
 - This is a file-level check only.
 - It does not detect transitive `std` usage through re-exported types.
+
+**Docs URL:** `docs/checks.md#forbidden-std-imports-high`
 
 **Fixture:** To be added; see issue #117.
 
@@ -186,10 +353,40 @@ A string literal anywhere in the file that matches the shape of a Stellar `StrKe
 
 Baking a fixed account or contract address into source code breaks the contract if that account is ever redeployed or rotated, and makes the contract harder to reuse across networks (e.g. testnet vs. mainnet) without a rebuild. Addresses should be passed in as parameters, read from storage, or supplied via configuration.
 
-**Limitations**
+**Vulnerable example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn pay(env: Env, amount: i128) {
+		// Finding: hardcoded Stellar address literal.
+		let recipient = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7";
+		env.storage().instance().set(&symbol_short!("rcpt"), &recipient);
+	}
+}
+```
+
+**Safe example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn pay(env: Env, recipient: Address, amount: i128) {
+		env.storage().instance().set(&symbol_short!("rcpt"), &recipient);
+	}
+}
+```
+
+**How to fix**
+
+Pass addresses in as parameters, read them from storage, or supply them via configuration instead of embedding them as string literals.
+
+**Known limitations**
 
 - Purely textual pattern matching — it does not verify the candidate is a valid `StrKey` checksum, so it can flag any 56-char `G...` or `C...` run, including ones in comments or non-address strings that happen to match the shape.
 - Does not track whether the literal is actually used to construct an `Address` (e.g. via `Address::from_str`) vs. just printed or compared.
+
+**Docs URL:** `docs/checks.md#hardcoded-address-medium`
 
 **Fixture:** `test-contracts/hardcoded-address-vulnerable/`, `test-contracts/hardcoded-address-safe/`
 
@@ -207,10 +404,44 @@ In `#[contractimpl]` methods: a local binding assigned from `invoke_contract(…
 
 Cross-contract call return values are externally influenced. Writing them to persistent ledger storage without validation can corrupt contract state or enable injection attacks.
 
-**Limitations**
+**Vulnerable example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn store_remote(env: Env, other: Address) {
+		// Finding: cross-contract return value written to storage unvalidated.
+		let value = env.invoke_contract::<u32>(&other, &symbol_short!("get"), ());
+		env.storage().persistent().set(&symbol_short!("value"), &value);
+	}
+}
+```
+
+**Safe example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn store_remote(env: Env, other: Address) {
+		let value = env.invoke_contract::<u32>(&other, &symbol_short!("get"), ());
+		if value > 1_000 {
+			panic!("value out of range");
+		}
+		env.storage().persistent().set(&symbol_short!("value"), &value);
+	}
+}
+```
+
+**How to fix**
+
+Validate the value returned by `invoke_contract` (range check, `match`, `ok_or*`, `checked_*`) before writing it to storage.
+
+**Known limitations**
 
 - Binding-level taint only; multi-step transformations that preserve the raw value are not tracked.
 - Validation done inside a helper function is not visible to this check.
+
+**Docs URL:** `docs/checks.md#unsafe-cross-contract-input-high`
 
 **Fixture:** tests in `crates/checks/src/xc_input.rs`
 
@@ -228,10 +459,37 @@ A file containing a `#[contractimpl]` (or `#[soroban_sdk::contractimpl]`) `impl`
 
 The Soroban SDK requires a `#[contract]` struct to be present alongside `#[contractimpl]`. A mismatch is almost always a copy-paste error and will produce a compile error or unexpected runtime behaviour.
 
-**Limitations**
+**Vulnerable example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn noop(env: Env) {}
+}
+```
+
+**Safe example**
+
+```rust
+#[contract]
+pub struct Contract;
+
+#[contractimpl]
+impl Contract {
+	pub fn noop(env: Env) {}
+}
+```
+
+**How to fix**
+
+Add a `#[contract]` struct declaration in the same file as the `#[contractimpl]` block.
+
+**Known limitations**
 
 - File-scoped only; does not resolve cross-file references.
 - Only `#[contract]` on a `struct` item is recognized.
+
+**Docs URL:** `docs/checks.md#missing-contract-annotation-low`
 
 **Fixture:** tests in `crates/checks/src/annotations.rs`
 
@@ -249,10 +507,41 @@ In `#[contractimpl]` methods: a call to `invoke_contract` or `try_call` where th
 
 Invoking contracts from a storage-derived address is effectively a delegate call — if an attacker can manipulate the stored address, they can execute arbitrary contract logic.
 
-**Limitations**
+**Vulnerable example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn forward(env: Env, data: Bytes) {
+		// Finding: callee address read from storage.
+		let target: Address = env.storage().persistent().get(&symbol_short!("target")).unwrap();
+		env.invoke_contract::<()>(&target, &symbol_short!("run"), (data,));
+	}
+}
+```
+
+**Safe example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn forward(env: Env, target: Address, data: Bytes) {
+		env.require_auth();
+		env.invoke_contract::<()>(&target, &symbol_short!("run"), (data,));
+	}
+}
+```
+
+**How to fix**
+
+Do not derive the callee address from storage for `invoke_contract` / `try_call`; pass it as a validated parameter or restrict it to a compile-time allowlist.
+
+**Known limitations**
 
 - Only detects when the address comes from storage in the same function; cross-function dataflow is not tracked.
 - Intentional use (e.g. proxy patterns) is still flagged — review and suppress as needed.
+
+**Docs URL:** `docs/checks.md#delegate-call-risk-high`
 
 **Fixture:** `test-contracts/delegate-vulnerable/`, `test-contracts/delegate-safe/`
 
@@ -268,10 +557,41 @@ Inside a single `#[contractimpl]` method: a storage write (`set`, `remove`, `ext
 
 `invoke_contract` hands control to an external, potentially untrusted contract. If that callee can call back into this contract before the caller's state has been finalized or re-validated, it may observe or act on stale/inconsistent state — the same class of bug as reentrancy in EVM contracts. Following checks-effects-interactions (perform external calls before writes, or re-read state after the call) avoids this.
 
-**Limitations**
+**Vulnerable example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn withdraw(env: Env, other: Address, amount: i128) {
+		// Finding: storage write followed by an external call.
+		env.storage().persistent().set(&symbol_short!("bal"), &amount);
+		env.invoke_contract::<()>(&other, &symbol_short!("notify"), ());
+	}
+}
+```
+
+**Safe example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn withdraw(env: Env, other: Address, amount: i128) {
+		env.invoke_contract::<()>(&other, &symbol_short!("notify"), ());
+		env.storage().persistent().set(&symbol_short!("bal"), &amount);
+	}
+}
+```
+
+**How to fix**
+
+Follow checks-effects-interactions: perform external calls before storage writes, or re-read and re-validate the relevant state after the call.
+
+**Known limitations**
 
 - Tracks a single, linear path through one method body; writes and calls reached through different branches of an `if`/`match`, or made from a helper function, are not correlated.
 - A storage read anywhere after the write clears the finding, even if it doesn't actually re-validate the state used by the subsequent `invoke_contract` call.
+
+**Docs URL:** `docs/checks.md#reentrancy-risk-high`
 
 **Fixture:** tests in `crates/checks/src/reentrancy.rs`
 
@@ -289,7 +609,37 @@ Inside `#[contractimpl]` methods: integer division (`/`) and compound division-a
 
 Integer division truncates the fractional part, which can lead to precision loss in financial calculations (e.g. fee splitting, reward distribution).
 
-**Limitations**
+**Vulnerable example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn split(env: Env, total: i128, parts: i128) -> i128 {
+		// Finding: integer division truncates the remainder.
+		total / parts
+	}
+}
+```
+
+**Safe example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn split(env: Env, total: i128, parts: i128) -> i128 {
+		if parts <= 0 {
+			panic!("invalid parts");
+		}
+		total.checked_div(parts).expect("division failed")
+	}
+}
+```
+
+**How to fix**
+
+Use `checked_div` with explicit rounding, or restructure the math so the remainder is handled deliberately (e.g. distribute dust to one recipient).
+
+**Known limitations**
 
 - Syntactic only — any non-literal divisor triggers the finding regardless of actual values.
 - Does not detect `checked_div` misuse or rounding strategies.
@@ -299,6 +649,8 @@ Integer division truncates the fractional part, which can lead to precision loss
   finding in that case, since the High finding already covers the same expression.
   Validating the divisor first (so `unchecked-divisor` does not fire) lets
   `integer-division-truncation` surface on its own.
+
+**Docs URL:** `docs/checks.md#integer-division-truncation-medium`
 
 **Fixture:** `test-contracts/division-vulnerable/`, `test-contracts/division-safe/`; tests in `crates/checks/src/division.rs`
 
@@ -316,10 +668,40 @@ In `#[contractimpl]` methods: storage mutations (`set`, `remove`, `extend_ttl`, 
 
 On-chain state changes should be accompanied by events so that off-chain indexers and users can observe state transitions. Silent state changes reduce transparency.
 
-**Limitations**
+**Vulnerable example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn set_value(env: Env, value: u32) {
+		// Finding: storage mutation with no event published.
+		env.storage().instance().set(&symbol_short!("value"), &value);
+	}
+}
+```
+
+**Safe example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn set_value(env: Env, value: u32) {
+		env.storage().instance().set(&symbol_short!("value"), &value);
+		env.events().publish((symbol_short!("value"),), value);
+	}
+}
+```
+
+**How to fix**
+
+Publish an event with `env.events().publish(...)` in every method that mutates storage.
+
+**Known limitations**
 
 - Does not verify that the event payload matches the mutation.
 - Events published in helper functions called by the method are not detected.
+
+**Docs URL:** `docs/checks.md#missing-event-emission-medium`
 
 **Fixture:** `test-contracts/events-vulnerable/`, `test-contracts/events-safe/`
 
@@ -343,11 +725,54 @@ Not flagged: reusing one source. Reading and then writing an entry with the same
 
 Duplicate storage keys cause silent overwrites. Two contract functions writing different data under the same `Symbol` key will clobber each other, leading to data corruption.
 
-**Limitations**
+**Vulnerable example**
+
+```rust
+const BALANCE: &str = "bal";
+const BALLOT: &str = "bal";
+
+#[contractimpl]
+impl Contract {
+	pub fn set_balance(env: Env, v: u32) {
+		// Finding: BALANCE and BALLOT resolve to the same key.
+		env.storage().persistent().set(&Symbol::new(&env, BALANCE), &v);
+	}
+
+	pub fn set_ballot(env: Env, v: u32) {
+		env.storage().persistent().set(&Symbol::new(&env, BALLOT), &v);
+	}
+}
+```
+
+**Safe example**
+
+```rust
+const BALANCE: &str = "balance";
+const BALLOT: &str = "ballot";
+
+#[contractimpl]
+impl Contract {
+	pub fn set_balance(env: Env, v: u32) {
+		env.storage().persistent().set(&Symbol::new(&env, BALANCE), &v);
+	}
+
+	pub fn set_ballot(env: Env, v: u32) {
+		env.storage().persistent().set(&Symbol::new(&env, BALLOT), &v);
+	}
+}
+```
+
+**How to fix**
+
+Give each storage slot a distinct key, and declare shared keys once as a named `const` rather than repeating inline literals.
+
+**Known limitations**
 
 - Only compares keys that share the same `#[contractimpl]` block; separate impl blocks (separate contracts) are not compared, by design.
 - Constants are resolved only when they are `&str` literals declared in the same file.
 - An inline literal used in two functions is reported even when both functions deliberately share the slot; prefer a named `const` for shared keys.
+
+**Docs URL:** `docs/checks.md#symbol-key-collision-medium`
 
 **Fixture:** Covered by inline `#[cfg(test)]` unit tests in `crates/checks/src/key_collision.rs`.
 
@@ -365,10 +790,44 @@ In `#[contractimpl]` methods: calls to token transfer functions (`transfer`, `tr
 
 Self-transfers waste ledger space, waste the caller's gas, and may indicate a logic bug or missing validation in the contract.
 
-**Limitations**
+**Vulnerable example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn transfer(env: Env, token: Address, from: Address, to: Address, amount: i128) {
+		// Finding: no from != to guard.
+		let client = token::Client::new(&env, &token);
+		client.transfer(&from, &to, &amount);
+	}
+}
+```
+
+**Safe example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn transfer(env: Env, token: Address, from: Address, to: Address, amount: i128) {
+		if from == to {
+			panic!("self transfer");
+		}
+		let client = token::Client::new(&env, &token);
+		client.transfer(&from, &to, &amount);
+	}
+}
+```
+
+**How to fix**
+
+Reject self-transfers before calling the token: add an `if from != to { ... }` guard or `assert!(from != to, ...)`.
+
+**Known limitations**
 
 - Guard detection is structural (presence of a comparison expression in the body); complex guard logic may not be recognized.
 - Only functions with "transfer" or "send" in the name are inspected.
+
+**Docs URL:** `docs/checks.md#self-transfer-medium`
 
 **Fixture:** `test-contracts/self-transfer-vulnerable/`, `test-contracts/self-transfer-safe/`
 
@@ -388,11 +847,45 @@ In `#[contractimpl]` methods whose name matches a sensitive set (e.g. `set_owner
 
 An authorization check such as `require_auth()` proves the *caller* is authorised; it does not validate the *value* of the address argument, so it is not accepted as a guard on its own.
 
-**Limitations**
+**Vulnerable example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn set_owner(env: Env, owner: Address) {
+		// Finding: no invalid-destination guard on the Address parameter.
+		env.require_auth();
+		env.storage().instance().set(&symbol_short!("owner"), &owner);
+	}
+}
+```
+
+**Safe example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn set_owner(env: Env, owner: Address) {
+		env.require_auth();
+		if owner == env.current_contract_address() {
+			panic!("owner cannot be the contract itself");
+		}
+		env.storage().instance().set(&symbol_short!("owner"), &owner);
+	}
+}
+```
+
+**How to fix**
+
+Compare the sensitive `Address` parameter against `env.current_contract_address()` (directly or inside `assert!`/`require!`) and reject the contract's own address.
+
+**Known limitations**
 
 - Guard detection is heuristic — only standard patterns are recognized (a direct comparison against `env.current_contract_address()`).
 - External validation in helper functions is not tracked.
 - `Address::default()`, `.is_zero()` and `.is_default()` are intentionally **not** accepted, since they do not compile against `soroban-sdk`.
+
+**Docs URL:** `docs/checks.md#missing-zero-address-check-medium`
 
 **Fixture:** tests in `crates/checks/src/zero_address.rs`
 
@@ -410,10 +903,42 @@ A `static mut` item anywhere at module scope (`syn::Item::Static` with `mutabili
 
 Soroban contract instances are stateless between invocations — each call may run in a fresh execution environment, so a `static mut` value is not guaranteed to persist on-chain and is unsafe to mutate outside of `unsafe` blocks. Using it for state that needs to survive between calls (counters, caches, flags) silently loses data or behaves inconsistently; on-chain state must go through `env.storage()`.
 
-**Limitations**
+**Vulnerable example**
+
+```rust
+// Finding: mutable global state at module scope.
+static mut COUNTER: u32 = 0;
+
+#[contractimpl]
+impl Contract {
+	pub fn bump(env: Env) {
+		unsafe { COUNTER += 1; }
+	}
+}
+```
+
+**Safe example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn bump(env: Env) {
+		let count: u32 = env.storage().instance().get(&symbol_short!("count")).unwrap_or(0);
+		env.storage().instance().set(&symbol_short!("count"), &(count + 1));
+	}
+}
+```
+
+**How to fix**
+
+Replace `static mut` with `env.storage()` (instance, persistent, or temporary) so state actually persists between invocations.
+
+**Known limitations**
 
 - Flags the declaration itself, not individual reads/writes — a single `static mut` only produces one finding regardless of how many places mutate it.
 - Does not distinguish genuinely persistent-looking usage (e.g. write-once init flags) from clearly incorrect uses; all `static mut` declarations are flagged the same way.
+
+**Docs URL:** `docs/checks.md#mutable-global-state-high`
 
 **Fixture:** `test-contracts/global-state-vulnerable/`, `test-contracts/global-state-safe/`
 
@@ -429,10 +954,42 @@ Public functions inside `#[contractimpl]` whose name contains `init`, `initializ
 
 Without a one-time guard, an attacker can call `initialize` again to overwrite the owner or reset critical contract state.
 
-**Limitations**
+**Vulnerable example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn initialize(env: Env, owner: Address) {
+		// Finding: initialize can be called again to overwrite the owner.
+		env.storage().instance().set(&symbol_short!("owner"), &owner);
+	}
+}
+```
+
+**Safe example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn initialize(env: Env, owner: Address) {
+		if env.storage().instance().has(&symbol_short!("owner")) {
+			panic!("already initialized");
+		}
+		env.storage().instance().set(&symbol_short!("owner"), &owner);
+	}
+}
+```
+
+**How to fix**
+
+Guard initialization with a one-time check such as `if env.storage().instance().has(&KEY) { panic!(...) }` before writing.
+
+**Known limitations**
 
 - Name-based heuristic; rename-based patterns (e.g. `bootstrap`) are not detected.
 - Any `.has()` / `.is_some()` anywhere in the function body clears the finding regardless of control-flow.
+
+**Docs URL:** `docs/checks.md#re-initialization-risk-high`
 
 **Fixture:** `test-contracts/reinit-vulnerable/`, `test-contracts/reinit-safe/`
 
@@ -448,9 +1005,39 @@ Inside `#[contractimpl]` methods, any call to `env.invoke_contract(…)` or `env
 
 Cross-contract calls may fail. Discarding the return value silently swallows errors and can leave the calling contract in an inconsistent state.
 
-**Limitations**
+**Vulnerable example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn call(env: Env, other: Address) {
+		// Finding: return value of invoke_contract is discarded.
+		env.invoke_contract::<u32>(&other, &symbol_short!("get"), ());
+	}
+}
+```
+
+**Safe example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn call(env: Env, other: Address) -> u32 {
+		let value = env.invoke_contract::<u32>(&other, &symbol_short!("get"), ());
+		value
+	}
+}
+```
+
+**How to fix**
+
+Bind the return value of `invoke_contract` / `invoke_contract_check` and propagate or handle it instead of discarding it.
+
+**Known limitations**
 
 - Only flags discarded or unreferenced return value bindings; does not track complex data flow.
+
+**Docs URL:** `docs/checks.md#unchecked-invoke-return-medium`
 
 **Fixture:** `test-contracts/invoke-return-vulnerable/`, `test-contracts/invoke-return-safe/`
 
@@ -467,10 +1054,44 @@ Inside `#[contractimpl]` methods, any call to `transfer` or `transfer_from` wher
 
 Attempting a transfer without verifying the sender has sufficient funds can cause a runtime panic, disrupting multi-step atomic operations.
 
-**Limitations**
+**Vulnerable example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn send(env: Env, token: Address, from: Address, to: Address, amount: i128) {
+		// Finding: transfer with no balance() check.
+		let client = token::Client::new(&env, &token);
+		client.transfer(&from, &to, &amount);
+	}
+}
+```
+
+**Safe example**
+
+```rust
+#[contractimpl]
+impl Contract {
+	pub fn send(env: Env, token: Address, from: Address, to: Address, amount: i128) {
+		let client = token::Client::new(&env, &token);
+		if client.balance(&from) < amount {
+			panic!("insufficient balance");
+		}
+		client.transfer(&from, &to, &amount);
+	}
+}
+```
+
+**How to fix**
+
+Check `client.balance(&from)` (or `authorized()`) and reject the call when the sender cannot cover the transfer.
+
+**Known limitations**
 
 - Purely syntactic: the `balance()` call may be on a different token client or unrelated receiver.
 - Does not verify that the balance check precedes the transfer in control flow.
+
+**Docs URL:** `docs/checks.md#missing-balance-check-high`
 
 **Fixture:** `test-contracts/balance-vulnerable/`, `test-contracts/balance-safe/`
 

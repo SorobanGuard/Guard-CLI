@@ -5,7 +5,9 @@ use clap_complete::{generate, Shell};
 use colored::Colorize;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 use soroban_guard_analyzer::{is_ignored_path, scan_directory_with_checks, ScanError};
-use soroban_guard_checks::{default_checks, default_checks_with_config, Finding, Severity};
+use soroban_guard_checks::{
+    default_checks, default_checks_with_config, default_checks_with_rules, Finding, Severity,
+};
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
@@ -96,6 +98,9 @@ enum Commands {
     Explain {
         /// Name of the check (e.g. `missing-require-auth`)
         check_name: String,
+        /// Disable colored output
+        #[arg(long)]
+        no_color: bool,
     },
     /// Print shell completion scripts for Bash, Zsh, Fish, or PowerShell
     Completions {
@@ -136,7 +141,7 @@ fn run_scan(
     active_checks: &[Box<dyn soroban_guard_checks::Check + Send + Sync>],
 ) -> i32 {
     match scan_directory_with_checks(&opts.path, &opts.exclude, &opts.includes, active_checks) {
-        Ok((results, files_scanned, files_skipped, _check_panics)) => {
+        Ok((results, files_scanned, files_skipped, check_panics)) => {
             let findings: Vec<Finding> = results.into_iter().flat_map(|r| r.findings).collect();
             let should_fail = findings.iter().any(|f| f.severity <= opts.fail_threshold);
 
@@ -150,8 +155,13 @@ fn run_scan(
                 )
             } else if opts.sarif {
                 Some(
-                    serde_json::to_string_pretty(&build_sarif(&findings, files_skipped))
-                        .map_err(|e| e.to_string()),
+                    serde_json::to_string_pretty(&build_sarif_with_outcomes(
+                        &findings,
+                        files_scanned,
+                        files_skipped,
+                        &check_panics,
+                    ))
+                    .map_err(|e| e.to_string()),
                 )
             } else if opts.markdown {
                 Some(Ok(render_markdown(&findings)))
@@ -410,7 +420,15 @@ fn main() {
             }
 
             let extra_sensitive = &cfg.checks.sensitive_names.extra;
-            let active_checks = default_checks_with_config(&all_disabled, extra_sensitive);
+            let active_checks = if cfg.rules.forbid.is_empty() {
+                default_checks_with_config(&all_disabled, extra_sensitive)
+            } else {
+                default_checks_with_rules(
+                    &all_disabled,
+                    extra_sensitive,
+                    cfg.rules.forbid.clone(),
+                )
+            };
 
             // Build a ScanOptions struct to pass around cleanly.
             let opts = ScanOptions {
@@ -602,7 +620,13 @@ fn main() {
             }
             println!("Wrote {}", config_path.display());
         }
-        Commands::Explain { check_name } => {
+        Commands::Explain {
+            check_name,
+            no_color,
+        } => {
+            if no_color || std::env::var_os("NO_COLOR").is_some() {
+                colored::control::set_override(false);
+            }
             let known = default_checks();
             if !known.iter().any(|c| c.name() == check_name) {
                 eprintln!(
@@ -619,6 +643,8 @@ fn main() {
             println!("Summary:   {}", summary);
             println!("Details:");
             println!("  {}", details);
+            println!();
+            print_check_docs(&check_name);
         }
         Commands::Completions { shell } => {
             let mut cmd = Cli::command();
@@ -662,7 +688,114 @@ fn truncate(findings: &[Finding], max: usize) -> (&[Finding], usize) {
     }
 }
 
+/// A single `toolExecutionNotifications` entry for SARIF output.
+struct SarifNotification {
+    level: &'static str,
+    message: String,
+    uri: Option<String>,
+}
+
+/// Build a SARIF notification for a skipped (generated) file.
+fn skipped_file_notification(path: &str) -> SarifNotification {
+    SarifNotification {
+        level: "note",
+        message: format!("Skipped generated file: {path}"),
+        uri: Some(path.to_string()),
+    }
+}
+
+/// Build a SARIF notification for a file that failed to parse.
+fn parse_error_notification(path: &str, message: &str) -> SarifNotification {
+    SarifNotification {
+        level: "error",
+        message: format!("Failed to parse {path}: {message}"),
+        uri: Some(path.to_string()),
+    }
+}
+
+/// Build a SARIF notification for a check that panicked while analysing a file.
+fn check_panic_notification(check: &str, path: &str, message: &str) -> SarifNotification {
+    SarifNotification {
+        level: "error",
+        message: format!("Check `{check}` panicked on {path}: {message}"),
+        uri: Some(path.to_string()),
+    }
+}
+
+/// Build the SARIF `invocations[0].toolExecutionNotifications` array.
+fn build_sarif_notifications(
+    files_scanned: usize,
+    files_skipped: usize,
+    notifications: &[SarifNotification],
+) -> Vec<serde_json::Value> {
+    let mut out: Vec<serde_json::Value> = notifications
+        .iter()
+        .map(|n| {
+            let mut obj = serde_json::json!({
+                "level": n.level,
+                "message": { "text": n.message },
+            });
+            if let Some(uri) = &n.uri {
+                obj["locations"] = serde_json::json!([{
+                    "physicalLocation": {
+                        "artifactLocation": { "uri": uri }
+                    }
+                }]);
+            }
+            obj
+        })
+        .collect();
+
+    if files_scanned == 0 {
+        out.push(serde_json::json!({
+            "level": "warning",
+            "message": { "text": "No files were scanned." }
+        }));
+    }
+
+    // Keep the skipped-file count visible even when no per-file notification was
+    // supplied (e.g. callers that only know the aggregate count).
+    if files_skipped > 0 && !notifications.iter().any(|n| n.level == "note") {
+        out.push(serde_json::json!({
+            "level": "note",
+            "message": { "text": format!("Skipped {files_skipped} generated file(s).") }
+        }));
+    }
+
+    out
+}
+
+/// Build a SARIF document from findings plus per-file outcomes (parse errors,
+/// skipped files, check panics). `executionSuccessful` is false whenever any
+/// `error`-level notification is present; exit codes are unaffected.
+fn build_sarif_with_outcomes(
+    findings: &[Finding],
+    files_scanned: usize,
+    files_skipped: usize,
+    check_panics: &[(String, String, String)],
+) -> serde_json::Value {
+    let mut notifications: Vec<SarifNotification> = Vec::new();
+    for (check, path, message) in check_panics {
+        notifications.push(check_panic_notification(check, path, message));
+    }
+    build_sarif_inner(
+        findings,
+        files_scanned,
+        files_skipped,
+        &notifications,
+    )
+}
+
 fn build_sarif(findings: &[Finding], files_skipped: usize) -> serde_json::Value {
+    build_sarif_inner(findings, 1, files_skipped, &[])
+}
+
+fn build_sarif_inner(
+    findings: &[Finding],
+    files_scanned: usize,
+    files_skipped: usize,
+    notifications: &[SarifNotification],
+) -> serde_json::Value {
     // Collect the highest severity observed for each check name so that
     // defaultConfiguration.level reflects the worst-case rule level rather than
     // whichever finding happens to appear first in the slice.
@@ -707,6 +840,10 @@ fn build_sarif(findings: &[Finding], files_skipped: usize) -> serde_json::Value 
         })
         .collect::<Vec<_>>();
 
+    let tool_notifications =
+        build_sarif_notifications(files_scanned, files_skipped, notifications);
+    let execution_successful = !notifications.iter().any(|n| n.level == "error");
+
     serde_json::json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -721,7 +858,8 @@ fn build_sarif(findings: &[Finding], files_skipped: usize) -> serde_json::Value 
                 }
             },
             "invocations": [{
-                "executionSuccessful": true,
+                "executionSuccessful": execution_successful,
+                "toolExecutionNotifications": tool_notifications,
                 "properties": {
                     "files_skipped": files_skipped
                 }
@@ -1002,6 +1140,214 @@ fn check_meta(name: &str) -> Option<&'static CheckMeta> {
     CHECK_METADATA.iter().find(|m| m.name == name)
 }
 
+/// Embedded per-check Markdown documentation, keyed by check name.
+/// Each document must contain the sections `## What it detects`, `## Vulnerable`,
+/// `## Safe`, `## How to fix`, and `## Known limitations`.
+const CHECK_DOCS: &[(&str, &str)] = &[
+    (
+        "missing-require-auth",
+        include_str!("../../../docs/checks/missing-require-auth.md"),
+    ),
+    (
+        "unchecked-arithmetic",
+        include_str!("../../../docs/checks/unchecked-arithmetic.md"),
+    ),
+    (
+        "unprotected-admin",
+        include_str!("../../../docs/checks/unprotected-admin.md"),
+    ),
+    (
+        "unsafe-storage-patterns",
+        include_str!("../../../docs/checks/unsafe-storage-patterns.md"),
+    ),
+    (
+        "missing-ttl-extension",
+        include_str!("../../../docs/checks/missing-ttl-extension.md"),
+    ),
+    (
+        "forbidden-std-imports",
+        include_str!("../../../docs/checks/forbidden-std-imports.md"),
+    ),
+    (
+        "hardcoded-address",
+        include_str!("../../../docs/checks/hardcoded-address.md"),
+    ),
+    (
+        "unsafe-cross-contract-input",
+        include_str!("../../../docs/checks/unsafe-cross-contract-input.md"),
+    ),
+    (
+        "missing-contract-annotation",
+        include_str!("../../../docs/checks/missing-contract-annotation.md"),
+    ),
+    (
+        "delegate-call-risk",
+        include_str!("../../../docs/checks/delegate-call-risk.md"),
+    ),
+    (
+        "integer-division-truncation",
+        include_str!("../../../docs/checks/integer-division-truncation.md"),
+    ),
+    (
+        "missing-event-emission",
+        include_str!("../../../docs/checks/missing-event-emission.md"),
+    ),
+    (
+        "symbol-key-collision",
+        include_str!("../../../docs/checks/symbol-key-collision.md"),
+    ),
+    (
+        "self-transfer",
+        include_str!("../../../docs/checks/self-transfer.md"),
+    ),
+    (
+        "missing-zero-address-check",
+        include_str!("../../../docs/checks/missing-zero-address-check.md"),
+    ),
+    (
+        "mutable-global-state",
+        include_str!("../../../docs/checks/mutable-global-state.md"),
+    ),
+    (
+        "re-initialization-risk",
+        include_str!("../../../docs/checks/re-initialization-risk.md"),
+    ),
+    (
+        "unchecked-invoke-return",
+        include_str!("../../../docs/checks/unchecked-invoke-return.md"),
+    ),
+    (
+        "missing-balance-check",
+        include_str!("../../../docs/checks/missing-balance-check.md"),
+    ),
+    (
+        "unbounded-vec-growth",
+        include_str!("../../../docs/checks/unbounded-vec-growth.md"),
+    ),
+    (
+        "unsafe-randomness",
+        include_str!("../../../docs/checks/unsafe-randomness.md"),
+    ),
+    (
+        "unchecked-divisor",
+        include_str!("../../../docs/checks/unchecked-divisor.md"),
+    ),
+    (
+        "reentrancy-risk",
+        include_str!("../../../docs/checks/reentrancy-risk.md"),
+    ),
+    (
+        "panic-in-contract",
+        include_str!("../../../docs/checks/panic-in-contract.md"),
+    ),
+    (
+        "unprotected-upgrade",
+        include_str!("../../../docs/checks/unprotected-upgrade.md"),
+    ),
+    (
+        "unprotected-token-mint",
+        include_str!("../../../docs/checks/unprotected-token-mint.md"),
+    ),
+    (
+        "unprotected-contract-deployment",
+        include_str!("../../../docs/checks/unprotected-contract-deployment.md"),
+    ),
+    (
+        "unchecked-token-amount",
+        include_str!("../../../docs/checks/unchecked-token-amount.md"),
+    ),
+    (
+        "large-loop",
+        include_str!("../../../docs/checks/large-loop.md"),
+    ),
+    (
+        "missing-nonce",
+        include_str!("../../../docs/checks/missing-nonce.md"),
+    ),
+    (
+        "uninitialized-storage-read",
+        include_str!("../../../docs/checks/uninitialized-storage-read.md"),
+    ),
+    (
+        "missing-event-for-admin-change",
+        include_str!("../../../docs/checks/missing-event-for-admin-change.md"),
+    ),
+    (
+        "missing-input-length-bound",
+        include_str!("../../../docs/checks/missing-input-length-bound.md"),
+    ),
+    (
+        "auth-after-storage-write",
+        include_str!("../../../docs/checks/auth-after-storage-write.md"),
+    ),
+];
+
+/// Look up the embedded Markdown documentation for a check.
+fn check_docs(name: &str) -> Option<&'static str> {
+    CHECK_DOCS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, doc)| *doc)
+}
+
+/// Extract the body of a `## <heading>` section from a Markdown document.
+/// Returns `None` when the heading is absent.
+fn extract_md_section<'a>(doc: &'a str, heading: &str) -> Option<&'a str> {
+    let marker = format!("## {heading}");
+    let mut lines = doc.lines();
+    let mut found = false;
+    let mut body = String::new();
+    for line in lines.by_ref() {
+        if line.trim() == marker {
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return None;
+    }
+    for line in lines {
+        if line.starts_with("## ") {
+            break;
+        }
+        body.push_str(line);
+        body.push('\n');
+    }
+    // Leak-free: return a slice of the original document when possible.
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Some("");
+    }
+    doc.find(trimmed).map(|idx| &doc[idx..idx + trimmed.len()])
+}
+
+/// Render the embedded Markdown documentation for a check to stdout, with
+/// ANSI styling honouring `--no-color`.
+fn print_check_docs(name: &str) {
+    let Some(doc) = check_docs(name) else {
+        return;
+    };
+    let sections = [
+        "What it detects",
+        "Vulnerable",
+        "Safe",
+        "How to fix",
+        "Known limitations",
+    ];
+    for heading in sections {
+        if let Some(body) = extract_md_section(doc, heading) {
+            println!("{}", heading.cyan().bold());
+            println!("{}", body);
+            println!();
+        }
+    }
+    let url = format!(
+        "https://github.com/SorobanGuard/Guard-CLI/blob/main/docs/checks/{name}.md"
+    );
+    println!("{}", "Docs URL".cyan().bold());
+    println!("{}", hyperlink(&url, &url));
+}
+
 fn explain_details(name: &str) -> &'static str {
     check_meta(name)
         .and_then(|m| m.long)
@@ -1249,6 +1595,39 @@ mod tests {
             rule_url: None,
             suggestion: None,
         }
+    }
+
+    #[test]
+    fn sarif_emits_notifications_for_parse_errors_and_skipped_files() {
+        let findings = vec![sample_finding("missing-require-auth", Severity::High, 10)];
+        let notifications = vec![
+            parse_error_notification("src/broken.rs", "unexpected token"),
+            skipped_file_notification("src/generated.rs"),
+        ];
+        let payload = build_sarif_inner(&findings, 2, 1, &notifications);
+        let inv = &payload["runs"][0]["invocations"][0];
+        assert_eq!(inv["executionSuccessful"], false);
+        let notes = inv["toolExecutionNotifications"].as_array().unwrap();
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0]["level"], "error");
+        assert_eq!(
+            notes[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+            "src/broken.rs"
+        );
+        assert_eq!(notes[1]["level"], "note");
+        assert_eq!(
+            notes[1]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+            "src/generated.rs"
+        );
+    }
+
+    #[test]
+    fn sarif_marks_zero_files_scanned_as_warning() {
+        let payload = build_sarif_inner(&[], 0, 0, &[]);
+        let inv = &payload["runs"][0]["invocations"][0];
+        assert_eq!(inv["executionSuccessful"], true);
+        let notes = inv["toolExecutionNotifications"].as_array().unwrap();
+        assert!(notes.iter().any(|n| n["level"] == "warning"));
     }
 
     #[test]
@@ -1604,6 +1983,27 @@ mod tests {
             low.contains("\u{1b}[2;37m"),
             "low check name should be dimmed white"
         );
+    }
+
+    #[test]
+    fn every_default_check_has_all_explain_sections() {
+        for check in default_checks() {
+            let name = check.name();
+            let doc = check_docs(name)
+                .unwrap_or_else(|| panic!("missing embedded docs for check {name}"));
+            for heading in [
+                "What it detects",
+                "Vulnerable",
+                "Safe",
+                "How to fix",
+                "Known limitations",
+            ] {
+                assert!(
+                    extract_md_section(doc, heading).is_some(),
+                    "check {name} docs missing section `## {heading}`"
+                );
+            }
+        }
     }
 
     #[test]
