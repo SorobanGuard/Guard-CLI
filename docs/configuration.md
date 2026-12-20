@@ -57,8 +57,22 @@ extra = ["drain", "sweep", "rescue_funds"]
 |-----|------|---------|--------|
 | `[scan] path` | string | unset | Scan path used when `scan` is given no positional path. The config is looked up from the current directory (same upward search as above), and a relative value is resolved against the current directory, not the config file's location. If neither a path argument nor this key is set, the scan exits `2`. |
 | `[scan] min_severity` | `"high"` \| `"medium"` \| `"low"` | unset | Same as `--fail-on`: exit `1` when a finding at or above this severity is present. |
-| `[checks] disabled` | list of strings | `[]` | Check names to skip, merged with any `--disable-check` flags. Unknown names cause the scan to exit `2`. |
+| `[checks] disabled` | list of strings | `[]` | Checks to skip, by name (`unsafe-randomness`) or rule id (`SG022`), merged with any `--disable-check` flags. Unknown names cause the scan to exit `2`. `soroban-guard list-checks --disabled` shows the result. |
 | `[checks.sensitive_names] extra` | list of strings | `[]` | Additional function-name patterns treated as privileged/admin-like, appended to the built-in list used **only** by `unprotected-admin`. Other checks (`missing-zero-address-check`, `unprotected-upgrade`, `unprotected-token-mint`, `unprotected-contract-deployment`) maintain their own separate hardcoded lists and are not affected by this option. |
+
+## Rule ids and renamed checks
+
+Every built-in check has a stable rule id (`SG001`, ...) shown by
+`soroban-guard list-checks` and `explain`, emitted as `rule_id` in JSON and
+used as the SARIF rule id. Anywhere a check is named (`[checks] disabled`,
+`--disable-check`, `// soroban-guard: allow(...)` comments and `explain`) the
+id works as well as the name.
+
+When a check is renamed, its old name becomes an alias: it keeps working and
+prints `warning: check name 'old' is deprecated, use 'new'` once per run.
+**Removal policy:** an alias is kept for at least two minor releases after the
+rename and is removed only in a release whose changelog lists it. Rule ids are
+never removed or reused, so referring to checks by id avoids renames entirely.
 
 ## Example
 

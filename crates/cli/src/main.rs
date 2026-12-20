@@ -4,9 +4,14 @@ use clap::{ArgGroup, CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, Shell};
 use colored::Colorize;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
-use soroban_guard_analyzer::{is_ignored_path, scan_directory_with_checks, ScanError};
-use soroban_guard_checks::{default_checks, default_checks_with_config, Finding, Severity};
-use std::collections::HashSet;
+use soroban_guard_analyzer::{
+    find_macro_generated_contracts, is_ignored_path, scan_directory_with_checks,
+    MacroContractWarning, ScanError,
+};
+use soroban_guard_checks::{
+    default_checks, default_checks_with_config, resolve_check_reference, rule_id_for, Finding,
+    Severity,
+};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -77,11 +82,29 @@ enum Commands {
         #[arg(long, value_name = "N", default_value_t = 0)]
         max_findings: usize,
     },
-    /// List the checks that are enabled by default
+    /// List the built-in checks, sorted by severity then name
     ListChecks {
         /// Emit machine-readable JSON instead of the default table
         #[arg(long)]
         json: bool,
+        /// Only list checks of this severity (high|medium|low); may be repeated
+        #[arg(long, value_name = "SEVERITY")]
+        severity: Vec<String>,
+        /// Only list checks that will run, given soroban-guard.toml and --disable-check
+        #[arg(long, conflicts_with = "disabled")]
+        enabled_only: bool,
+        /// Only list checks that are disabled by soroban-guard.toml or --disable-check
+        #[arg(long)]
+        disabled: bool,
+        /// Treat this check as disabled (name or rule id); may be repeated
+        #[arg(long, value_name = "CHECK")]
+        disable_check: Vec<String>,
+        /// Directory to start the soroban-guard.toml search from (default: current directory)
+        #[arg(long, value_name = "PATH")]
+        config_dir: Option<PathBuf>,
+        /// Print the config file used and where each disable came from
+        #[arg(long)]
+        verbose: bool,
     },
     /// Write a commented starter soroban-guard.toml file
     Init {
@@ -94,7 +117,7 @@ enum Commands {
     },
     /// Print full documentation for a named check
     Explain {
-        /// Name of the check (e.g. `missing-require-auth`)
+        /// Name or rule id of the check (e.g. `missing-require-auth` or `SG001`)
         check_name: String,
     },
     /// Print shell completion scripts for Bash, Zsh, Fish, or PowerShell
@@ -138,6 +161,22 @@ fn run_scan(
     match scan_directory_with_checks(&opts.path, &opts.exclude, &opts.includes, active_checks) {
         Ok((results, files_scanned, files_skipped, _check_panics)) => {
             let findings: Vec<Finding> = results.into_iter().flat_map(|r| r.findings).collect();
+            // #1172: contract code inside macro_rules! bodies is invisible to the
+            // checks; say so instead of implying it was clean. Never affects the exit code.
+            let warnings =
+                find_macro_generated_contracts(&opts.path, &opts.exclude, &opts.includes)
+                    .unwrap_or_default();
+            if !opts.quiet {
+                for w in &warnings {
+                    eprintln!(
+                        "{} {}:{}: {}",
+                        "warning:".yellow().bold(),
+                        w.file_path,
+                        w.line,
+                        w.message
+                    );
+                }
+            }
             let should_fail = findings.iter().any(|f| f.severity <= opts.fail_threshold);
 
             // Produce the serialized payload for the selected structured format,
@@ -145,13 +184,17 @@ fn run_scan(
             // All three formats use println! (trailing newline) as the convention.
             let structured_payload: Option<Result<String, String>> = if opts.json {
                 Some(
-                    json_payload(&findings, files_scanned, files_skipped)
+                    json_payload_with_warnings(&findings, files_scanned, files_skipped, &warnings)
                         .map_err(|e| e.to_string()),
                 )
             } else if opts.sarif {
                 Some(
-                    serde_json::to_string_pretty(&build_sarif(&findings, files_skipped))
-                        .map_err(|e| e.to_string()),
+                    serde_json::to_string_pretty(&build_sarif_with_warnings(
+                        &findings,
+                        files_skipped,
+                        &warnings,
+                    ))
+                    .map_err(|e| e.to_string()),
                 )
             } else if opts.markdown {
                 Some(Ok(render_markdown(&findings)))
@@ -381,28 +424,17 @@ fn main() {
                 }
             };
 
-            // Merge config disabled list with --disable-check flags.
-            let mut all_disabled: Vec<String> = cfg.checks.disabled.clone();
-            for name in &disable_check {
-                if !all_disabled.contains(name) {
-                    all_disabled.push(name.clone());
-                }
-            }
-
-            // Validate disabled names against known checks.
-            let known_checks = default_checks();
-            {
-                let known_names: HashSet<&str> = known_checks.iter().map(|c| c.name()).collect();
-                for name in &all_disabled {
-                    if !known_names.contains(name.as_str()) {
-                        emit_setup_error(
-                            &format!(
-                                "unknown check `{}`. Run `soroban-guard list-checks` to see available checks.",
-                                name
-                            ),
-                            json,
-                        );
-                    }
+            // Merge config disabled list with --disable-check flags. Each entry may be a
+            // check name, a rule id (SG001) or a deprecated alias; all resolve to the
+            // current name, and unknown entries are a setup error.
+            let mut all_disabled: Vec<String> = Vec::new();
+            for reference in cfg.checks.disabled.iter().chain(disable_check.iter()) {
+                let name = match resolve_disable_reference(reference) {
+                    Ok(name) => name,
+                    Err(message) => emit_setup_error(&message, json),
+                };
+                if !all_disabled.contains(&name) {
+                    all_disabled.push(name);
                 }
             }
             if !all_disabled.is_empty() && !quiet {
@@ -552,9 +584,75 @@ fn main() {
                 }
             }
         }
-        Commands::ListChecks { json } => {
+        Commands::ListChecks {
+            json,
+            severity,
+            enabled_only,
+            disabled,
+            disable_check,
+            config_dir,
+            verbose,
+        } => {
+            let mut severities = Vec::new();
+            for value in &severity {
+                match parse_fail_on(value) {
+                    Ok(sev) => severities.push(sev),
+                    Err(bad) => emit_setup_error(
+                        &format!(
+                            "unknown --severity value `{bad}`. Expected one of: high, medium, low"
+                        ),
+                        json,
+                    ),
+                }
+            }
+            let start = config_dir.unwrap_or_else(|| PathBuf::from("."));
+            let (cfg, config_path) = match config::load(&start) {
+                Ok((c, p)) => (c.unwrap_or_default(), p),
+                Err(e) => emit_setup_error(&e.to_string(), json),
+            };
+            // name -> where it was disabled
+            let mut disabled_by: Vec<(String, String)> = Vec::new();
+            let config_label = config_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "soroban-guard.toml".to_string());
+            for (reference, source) in cfg
+                .checks
+                .disabled
+                .iter()
+                .map(|r| (r, config_label.clone()))
+                .chain(
+                    disable_check
+                        .iter()
+                        .map(|r| (r, "--disable-check".to_string())),
+                )
+            {
+                match resolve_disable_reference(reference) {
+                    Ok(name) => {
+                        if !disabled_by.iter().any(|(n, _)| *n == name) {
+                            disabled_by.push((name, source));
+                        }
+                    }
+                    Err(message) => emit_setup_error(&message, json),
+                }
+            }
+            if verbose {
+                match &config_path {
+                    Some(p) => eprintln!("Using config file {}", p.display()),
+                    None => eprintln!("No soroban-guard.toml found"),
+                }
+                for (name, source) in &disabled_by {
+                    eprintln!("{name} disabled by {source}");
+                }
+            }
+            let filter = ListFilter {
+                severities,
+                enabled_only,
+                disabled_only: disabled,
+            };
+            let rows = list_check_rows(&disabled_by, &filter);
             if json {
-                match list_checks_json() {
+                match list_checks_json_rows(&rows) {
                     Ok(payload) => println!("{payload}"),
                     Err(e) => {
                         eprintln!("{} {}", "error:".red().bold(), e);
@@ -562,9 +660,12 @@ fn main() {
                     }
                 }
             } else {
-                for check in default_checks() {
-                    let (severity, description) = describe_check(check.name());
-                    println!("{} | {} | {}", check.name(), severity, description);
+                for row in &rows {
+                    let state = if row.enabled { "" } else { " (disabled)" };
+                    println!(
+                        "{} | {} | {} | {}{}",
+                        row.id, row.name, row.severity, row.description, state
+                    );
                 }
                 println!();
                 println!(
@@ -603,18 +704,29 @@ fn main() {
             println!("Wrote {}", config_path.display());
         }
         Commands::Explain { check_name } => {
-            let known = default_checks();
-            if !known.iter().any(|c| c.name() == check_name) {
-                eprintln!(
-                    "{} unknown check `{}`. Run `soroban-guard list-checks` to see available checks.",
-                    "error:".red().bold(),
-                    check_name
-                );
-                std::process::exit(2);
-            }
+            let check_name = match resolve_check_reference(&check_name) {
+                Some(resolved) => {
+                    if let Some(alias) = &resolved.deprecated_alias {
+                        eprintln!(
+                            "warning: check name '{}' is deprecated, use '{}'",
+                            alias, resolved.name
+                        );
+                    }
+                    resolved.name
+                }
+                None => {
+                    eprintln!(
+                        "{} unknown check `{}`. Run `soroban-guard list-checks` to see available checks.",
+                        "error:".red().bold(),
+                        check_name
+                    );
+                    std::process::exit(2);
+                }
+            };
             let (severity, summary) = describe_check(&check_name);
             let details = explain_details(&check_name);
             println!("Name:      {}", check_name);
+            println!("Rule ID:   {}", rule_id_for(&check_name).unwrap_or("-"));
             println!("Severity:  {}", severity.to_uppercase());
             println!("Summary:   {}", summary);
             println!("Details:");
@@ -662,7 +774,22 @@ fn truncate(findings: &[Finding], max: usize) -> (&[Finding], usize) {
     }
 }
 
+#[cfg(test)]
 fn build_sarif(findings: &[Finding], files_skipped: usize) -> serde_json::Value {
+    build_sarif_with_warnings(findings, files_skipped, &[])
+}
+
+/// SARIF id for a check: its stable rule id (`SG001`), or the name for custom
+/// checks without one.
+fn sarif_rule_id(name: &str) -> &str {
+    rule_id_for(name).unwrap_or(name)
+}
+
+fn build_sarif_with_warnings(
+    findings: &[Finding],
+    files_skipped: usize,
+    warnings: &[MacroContractWarning],
+) -> serde_json::Value {
     // Collect the highest severity observed for each check name so that
     // defaultConfiguration.level reflects the worst-case rule level rather than
     // whichever finding happens to appear first in the slice.
@@ -682,7 +809,8 @@ fn build_sarif(findings: &[Finding], files_skipped: usize) -> serde_json::Value 
         .iter()
         .map(|(name, &sev)| {
             serde_json::json!({
-                "id": name,
+                "id": sarif_rule_id(name),
+                "name": name,
                 "shortDescription": { "text": describe_rule(name) },
                 "fullDescription": { "text": describe_rule(name) },
                 "defaultConfiguration": { "level": severity_to_sarif_level(sev) },
@@ -694,7 +822,7 @@ fn build_sarif(findings: &[Finding], files_skipped: usize) -> serde_json::Value 
         .iter()
         .map(|finding| {
             serde_json::json!({
-                "ruleId": finding.check_name,
+                "ruleId": sarif_rule_id(&finding.check_name),
                 "level": severity_to_sarif_level(finding.severity),
                 "message": { "text": finding.description },
                 "locations": [{
@@ -722,6 +850,16 @@ fn build_sarif(findings: &[Finding], files_skipped: usize) -> serde_json::Value 
             },
             "invocations": [{
                 "executionSuccessful": true,
+                "toolExecutionNotifications": warnings.iter().map(|w| serde_json::json!({
+                    "level": "warning",
+                    "message": { "text": w.message },
+                    "locations": [{
+                        "physicalLocation": {
+                            "artifactLocation": { "uri": w.file_path },
+                            "region": { "startLine": w.line }
+                        }
+                    }]
+                })).collect::<Vec<_>>(),
                 "properties": {
                     "files_skipped": files_skipped
                 }
@@ -1018,16 +1156,82 @@ fn describe_check(name: &str) -> (&'static str, &'static str) {
         .unwrap_or(("low", "Custom detector"))
 }
 
-fn list_checks_json() -> Result<String, serde_json::Error> {
-    let checks = default_checks()
-        .into_iter()
+/// Resolves a `[checks] disabled` / `--disable-check` entry (name, rule id or
+/// deprecated alias) to the current check name, warning once per alias.
+fn resolve_disable_reference(reference: &str) -> Result<String, String> {
+    match resolve_check_reference(reference) {
+        Some(resolved) => {
+            // canonical_check_name prints the one-per-run deprecation warning.
+            Ok(soroban_guard_checks::canonical_check_name(
+                resolved
+                    .deprecated_alias
+                    .as_deref()
+                    .unwrap_or(&resolved.name),
+            ))
+        }
+        None => Err(format!(
+            "unknown check `{reference}`. Run `soroban-guard list-checks` to see available checks."
+        )),
+    }
+}
+
+struct ListFilter {
+    severities: Vec<Severity>,
+    enabled_only: bool,
+    disabled_only: bool,
+}
+
+struct CheckRow {
+    id: &'static str,
+    name: String,
+    severity: &'static str,
+    description: &'static str,
+    rule: &'static str,
+    enabled: bool,
+}
+
+/// Rows for `list-checks`: filtered, then sorted by severity (high first) and name.
+fn list_check_rows(disabled_by: &[(String, String)], filter: &ListFilter) -> Vec<CheckRow> {
+    let mut rows: Vec<(Severity, CheckRow)> = default_checks()
+        .iter()
         .map(|check| {
-            let (severity, description) = describe_check(check.name());
+            let name = check.name().to_string();
+            let (severity, description) = describe_check(&name);
+            let sev = parse_fail_on(severity).unwrap_or(Severity::Low);
+            let enabled = !disabled_by.iter().any(|(n, _)| *n == name);
+            (
+                sev,
+                CheckRow {
+                    id: check.id(),
+                    rule: describe_rule(&name),
+                    name,
+                    severity,
+                    description,
+                    enabled,
+                },
+            )
+        })
+        .filter(|(sev, row)| {
+            (filter.severities.is_empty() || filter.severities.contains(sev))
+                && (!filter.enabled_only || row.enabled)
+                && (!filter.disabled_only || !row.enabled)
+        })
+        .collect();
+    rows.sort_by(|(sa, a), (sb, b)| sa.cmp(sb).then_with(|| a.name.cmp(&b.name)));
+    rows.into_iter().map(|(_, row)| row).collect()
+}
+
+fn list_checks_json_rows(rows: &[CheckRow]) -> Result<String, serde_json::Error> {
+    let checks = rows
+        .iter()
+        .map(|row| {
             serde_json::json!({
-                "name": check.name(),
-                "severity": severity,
-                "description": description,
-                "rule": describe_rule(check.name()),
+                "id": row.id,
+                "name": row.name,
+                "severity": row.severity,
+                "enabled": row.enabled,
+                "description": row.description,
+                "rule": row.rule,
             })
         })
         .collect::<Vec<_>>();
@@ -1058,12 +1262,35 @@ fn severity_counts(findings: &[Finding]) -> (usize, usize, usize) {
     (high, medium, low)
 }
 
+#[cfg(test)]
 fn json_payload(
     findings: &[Finding],
     files_scanned: usize,
     files_skipped: usize,
 ) -> Result<String, serde_json::Error> {
+    json_payload_with_warnings(findings, files_scanned, files_skipped, &[])
+}
+
+fn json_payload_with_warnings(
+    findings: &[Finding],
+    files_scanned: usize,
+    files_skipped: usize,
+    warnings: &[MacroContractWarning],
+) -> Result<String, serde_json::Error> {
     let (high, medium, low) = severity_counts(findings);
+    // Each finding gains `rule_id` (stable id, e.g. "SG001") next to `check_name`.
+    let findings: Vec<serde_json::Value> = findings
+        .iter()
+        .map(|f| {
+            let mut value = serde_json::to_value(f).unwrap_or(serde_json::Value::Null);
+            if let serde_json::Value::Object(map) = &mut value {
+                if let Some(id) = rule_id_for(&f.check_name) {
+                    map.insert("rule_id".to_string(), serde_json::Value::from(id));
+                }
+            }
+            value
+        })
+        .collect();
 
     let envelope = serde_json::json!({
         "tool": {
@@ -1077,7 +1304,8 @@ fn json_payload(
             "medium": medium,
             "low": low,
             "files_scanned": files_scanned,
-            "files_skipped": files_skipped
+            "files_skipped": files_skipped,
+            "warnings": warnings
         },
         "findings": findings
     });
@@ -1278,8 +1506,10 @@ mod tests {
             payload["runs"][0]["tool"]["driver"]["semanticVersion"],
             env!("CARGO_PKG_VERSION")
         );
+        // SARIF ids are the stable rule ids; the check name is the rule's `name`.
+        assert_eq!(payload["runs"][0]["results"][0]["ruleId"], "SG001");
         assert_eq!(
-            payload["runs"][0]["results"][0]["ruleId"],
+            payload["runs"][0]["tool"]["driver"]["rules"][0]["name"],
             "missing-require-auth"
         );
     }

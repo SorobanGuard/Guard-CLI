@@ -445,6 +445,7 @@ name = "soroban-guard-analyzer"
 version = "0.1.0"
 dependencies = [
  "glob",
+ "proc-macro2",
  "rayon",
  "serde",
  "soroban-guard-checks",
@@ -461,6 +462,7 @@ dependencies = [
  "quote",
  "serde",
  "syn 2.0.118",
+ "walkdir",
 ]
 
 [[package]]

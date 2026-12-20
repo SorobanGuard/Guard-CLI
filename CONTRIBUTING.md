@@ -157,6 +157,18 @@ Use [`crates/checks/src/auth.rs`](crates/checks/src/auth.rs) as the canonical la
      a reason, in its `TRIGGERS_ALLOW_LIST`);
    - an entry in its `FIXTURES` table mapping `my-rule` to its fixture base name, with both
      `test-contracts/<base>-vulnerable/src/lib.rs` and `<base>-safe/src/lib.rs` present.
+   - a stable rule id: append `("SG0NN", "my-rule")` to `RULE_IDS` in
+     `crates/checks/src/lib.rs` with the next unused number.
+
+### Rule id allocation
+
+Rule ids are **append-only**. A new check takes the next free number after the
+last entry in `RULE_IDS`. Never reuse, renumber or reassign an id: when a check
+is renamed, keep its id and change only the name in the table (and return the
+old name from `Check::aliases()` so configs keep working); when a check is
+removed, delete its table row and leave the number unused forever. The
+`every_default_check_has_a_unique_rule_id` test fails if a check has no id or
+two share one.
 
 ---
 
