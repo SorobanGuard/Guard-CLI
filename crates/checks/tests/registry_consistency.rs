@@ -4,7 +4,7 @@
 //! new checks; this test makes them mandatory. Failures list every missing item.
 
 use soroban_guard_checks::default_checks;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Fixture directory base per check (`test-contracts/<base>-vulnerable` and
@@ -160,5 +160,111 @@ fn test_tables_only_name_registered_checks() {
     assert!(
         stale.is_empty(),
         "entries for checks that are not registered: {stale:?}"
+    );
+}
+
+/// Option keys documented for each check in docs/checks.md, parsed from
+/// `### Options` tables: a row starting with ``| `key` `` names an option.
+fn documented_options() -> BTreeMap<String, BTreeSet<String>> {
+    let mut options: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut current: Option<String> = None;
+    let mut in_options = false;
+
+    for line in read("docs/checks.md").lines() {
+        if let Some(rest) = line.strip_prefix("## `") {
+            current = rest.split_once('`').map(|(name, _)| name.to_string());
+            in_options = false;
+            continue;
+        }
+        if line.starts_with("## ") {
+            current = None;
+            in_options = false;
+            continue;
+        }
+        if line.trim() == "### Options" {
+            in_options = true;
+            continue;
+        }
+        if line.starts_with("### ") {
+            in_options = false;
+            continue;
+        }
+        if !in_options {
+            continue;
+        }
+        let Some(check) = current.as_ref() else {
+            continue;
+        };
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed.strip_prefix("| `") else {
+            continue;
+        };
+        if let Some((key, _)) = rest.split_once('`') {
+            options
+                .entry(check.clone())
+                .or_default()
+                .insert(key.to_string());
+        }
+    }
+    options
+}
+
+#[test]
+fn per_check_options_are_documented() {
+    let documented = documented_options();
+    let mut missing = Vec::new();
+
+    for check in default_checks() {
+        let name = check.name();
+        let declared: BTreeSet<String> = check
+            .options()
+            .iter()
+            .map(|o| o.name.to_string())
+            .collect();
+        let docs = documented.get(name).cloned().unwrap_or_default();
+
+        for key in declared.difference(&docs) {
+            missing.push(format!(
+                "{name}: option `{key}` is not documented in a `### Options` table in docs/checks.md"
+            ));
+        }
+        for key in docs.difference(&declared) {
+            missing.push(format!(
+                "{name}: docs/checks.md documents option `{key}` that the check does not declare"
+            ));
+        }
+    }
+
+    assert!(
+        missing.is_empty(),
+        "{} per-check option documentation problem(s):\n  - {}",
+        missing.len(),
+        missing.join("\n  - ")
+    );
+}
+
+#[test]
+fn declared_options_have_unique_names_and_descriptions() {
+    let mut problems = Vec::new();
+    for check in default_checks() {
+        let name = check.name();
+        let mut seen = BTreeSet::new();
+        for option in check.options() {
+            if !seen.insert(option.name) {
+                problems.push(format!("{name}: duplicate option `{}`", option.name));
+            }
+            if option.description.trim().is_empty() {
+                problems.push(format!(
+                    "{name}: option `{}` has an empty description",
+                    option.name
+                ));
+            }
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "{} option metadata problem(s):\n  - {}",
+        problems.len(),
+        problems.join("\n  - ")
     );
 }

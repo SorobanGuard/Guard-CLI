@@ -138,8 +138,21 @@
               "fullDescription": {
                 "text": "Method writes to storage without env.require_auth()"
               },
+              "help": {
+                "markdown": "## Method writes to storage without env.require_auth()\n\nMethod writes to storage without env.require_auth()\n\n**Suggestion:** Call `env.require_auth()` before mutating contract state.",
+                "text": "Method writes to storage without env.require_auth()\n\nSuggestion: Call `env.require_auth()` before mutating contract state."
+              },
               "helpUri": "https://github.com/SorobanGuard/Guard-CLI",
               "id": "missing-require-auth",
+              "properties": {
+                "precision": "very-high",
+                "security-severity": "8.0",
+                "tags": [
+                  "security",
+                  "soroban",
+                  "high"
+                ]
+              },
               "shortDescription": {
                 "text": "Method writes to storage without env.require_auth()"
               }
@@ -151,8 +164,21 @@
               "fullDescription": {
                 "text": "State-mutating function emits no events"
               },
+              "help": {
+                "markdown": "## State-mutating function emits no events\n\nState-mutating function emits no events\n\n**Suggestion:** Emit an event with `env.events().publish(…)` after mutating state.",
+                "text": "State-mutating function emits no events\n\nSuggestion: Emit an event with `env.events().publish(…)` after mutating state."
+              },
               "helpUri": "https://github.com/SorobanGuard/Guard-CLI",
               "id": "missing-event-emission",
+              "properties": {
+                "precision": "high",
+                "security-severity": "5.0",
+                "tags": [
+                  "security",
+                  "soroban",
+                  "medium"
+                ]
+              },
               "shortDescription": {
                 "text": "State-mutating function emits no events"
               }

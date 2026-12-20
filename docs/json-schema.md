@@ -205,6 +205,63 @@ value identically (i.e. use an optional/nullable field type, not a required one)
 
 ---
 
+## NDJSON output (`--ndjson`)
+
+For streaming consumers and very large reports, `--ndjson` emits
+newline-delimited JSON instead of a single document. Each line is a complete,
+self-contained JSON object, so consumers can process findings as they arrive
+without buffering the whole report.
+
+```bash
+soroban-guard scan ./my-contract --ndjson
+```
+
+### Line format
+
+Every finding is printed as one single-line JSON object with exactly the same
+fields as an element of `findings[]` in the `--json` envelope (see
+[`Finding` object](#finding-object) above), including the optional-field
+behaviour for `rule_url` and `suggestion`:
+
+```json
+{"check_name":"missing-require-auth","severity":"high","file_path":"src/lib.rs","line":12,"function_name":"set_balance","description":"Public function writes to storage without calling env.require_auth().","rule_url":"https://github.com/SorobanGuard/Guard-CLI/blob/main/docs/checks.md#missing-require-auth-high","suggestion":"Add env.require_auth(); at the top of the function body."}
+{"check_name":"unchecked-arithmetic","severity":"medium","file_path":"src/token.rs","line":47,"function_name":"mint","description":"Wrapping addition on `count` may overflow.","suggestion":"Use checked_add() or saturating_add() instead of +"}
+```
+
+After all findings, exactly one final summary line is emitted. It carries the
+`type` discriminator `"summary"` plus the same `summary` and `tool` objects
+used by the `--json` envelope:
+
+```json
+{"type":"summary","summary":{"total":2,"high":1,"medium":1,"low":0,"files_scanned":3,"files_skipped":0},"tool":{"name":"soroban-guard","version":"0.1.0"}}
+```
+
+A scan with no findings emits only the summary line.
+
+### Ordering
+
+Findings are emitted in the same deterministic order as the other output
+formats (see #1021), so repeated scans of unchanged sources produce
+byte-identical output. The summary line is always last.
+
+### Errors
+
+On a scan error (I/O failure or parse error) the tool exits with code `2` and
+emits the same reduced error envelope as `--json` (see
+[Top-level envelope](#top-level-envelope)), as a single line:
+
+```json
+{"error":"failed to read src/lib.rs: permission denied","errors":["failed to read src/lib.rs: permission denied"]}
+```
+
+### Mutual exclusion
+
+`--ndjson` is mutually exclusive with the other structured output formats
+(`--json`, `--sarif`, `--markdown`). Passing more than one is a usage error and
+the tool exits with code `2` without scanning.
+
+---
+
 ## Stability guarantees
 
 | What is stable | What may change |
@@ -225,8 +282,11 @@ Parsers should treat unknown JSON keys as ignored (forward compatibility).
 |---|---|---|
 | *(none)* | Coloured terminal text | N/A — not machine-readable |
 | `--json` | JSON (this document) | `docs/json-schema.md` |
+| `--ndjson` | Newline-delimited JSON (this document) | `docs/json-schema.md#ndjson-output---ndjson` |
 | `--sarif` | SARIF 2.1.0 | [schemastore.org/sarif-2.1.0](https://json.schemastore.org/sarif-2.1.0.json) |
 | `--markdown` | Markdown table | N/A |
 
+`--ndjson` is mutually exclusive with `--json`, `--sarif`, and `--markdown`.
+
 See [`docs/integrations.md`](integrations.md) for CI and editor snippets that
-consume the `--json` and `--sarif` outputs.
+consume the `--json`, `--ndjson`, and `--sarif` outputs.
