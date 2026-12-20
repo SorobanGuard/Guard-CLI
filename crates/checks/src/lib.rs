@@ -10,12 +10,14 @@ pub mod division;
 pub mod events;
 pub mod global_state;
 pub mod hardcoded_address;
+pub mod hardcoded_token_decimals;
 pub mod invoke_return;
 pub mod key_collision;
 pub mod large_loop;
 pub mod missing_event_for_admin_change;
 pub mod missing_input_length_bound;
 pub mod missing_nonce;
+pub mod no_withdraw_path;
 pub mod overflow;
 pub mod panics;
 pub mod reentrancy;
@@ -46,12 +48,14 @@ pub use division::IntegerDivisionTruncationCheck;
 pub use events::MissingEventEmissionCheck;
 pub use global_state::MutableGlobalStateCheck;
 pub use hardcoded_address::HardcodedAddressCheck;
+pub use hardcoded_token_decimals::HardcodedTokenDecimalsCheck;
 pub use invoke_return::UncheckedInvokeReturnCheck;
 pub use key_collision::SymbolKeyCollisionCheck;
 pub use large_loop::LargeLoopCheck;
 pub use missing_event_for_admin_change::MissingEventForAdminChangeCheck;
 pub use missing_input_length_bound::MissingInputLengthBoundCheck;
 pub use missing_nonce::MissingNonceCheck;
+pub use no_withdraw_path::NoWithdrawPathCheck;
 pub use overflow::UncheckedArithmeticCheck;
 pub use panics::PanicInContractCheck;
 pub use reentrancy::ReentrancyRiskCheck;
@@ -230,6 +234,8 @@ fn all_checks_base() -> Vec<Box<dyn Check + Send + Sync>> {
         Box::new(ReentrancyRiskCheck),
         Box::new(MissingEventForAdminChangeCheck),
         Box::new(MissingInputLengthBoundCheck),
+        Box::new(HardcodedTokenDecimalsCheck),
+        Box::new(NoWithdrawPathCheck),
     ]
 }
 
@@ -331,10 +337,12 @@ mod finding_tests {
         include_str!("../../../test-contracts/event-vulnerable/src/lib.rs"),
         include_str!("../../../test-contracts/global-state-vulnerable/src/lib.rs"),
         include_str!("../../../test-contracts/hardcoded-address-vulnerable/src/lib.rs"),
+        include_str!("../../../test-contracts/hardcoded-token-decimals-vulnerable/src/lib.rs"),
         include_str!("../../../test-contracts/input-length-vulnerable/src/lib.rs"),
         include_str!("../../../test-contracts/invoke-return-vulnerable/src/lib.rs"),
         include_str!("../../../test-contracts/key-collision-vulnerable/src/lib.rs"),
         include_str!("../../../test-contracts/large-loop-vulnerable/src/lib.rs"),
+        include_str!("../../../test-contracts/no-withdraw-path-vulnerable/src/lib.rs"),
         include_str!("../../../test-contracts/nonce-vulnerable/src/lib.rs"),
         include_str!("../../../test-contracts/panic-vulnerable/src/lib.rs"),
         include_str!("../../../test-contracts/reentrancy-vulnerable/src/lib.rs"),

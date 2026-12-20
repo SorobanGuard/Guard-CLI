@@ -278,3 +278,13 @@ fn input_length_fixtures() {
 fn large_loop_fixtures() {
     assert_fixture_pair("large-loop", "large-loop");
 }
+
+#[test]
+fn hardcoded_token_decimals_fixtures() {
+    assert_fixture_pair("hardcoded-token-decimals", "hardcoded-token-decimals");
+}
+
+#[test]
+fn no_withdraw_path_fixtures() {
+    assert_fixture_pair("no-withdraw-path", "no-withdraw-path");
+}

@@ -804,3 +804,47 @@ Passing a zero or negative token amount to a transfer or mint call can result in
 - Validation performed inside a helper function called by the flagged method is not visible to this check.
 
 **Fixture:** tests in `crates/checks/src/unchecked_token_amount.rs`
+
+---
+
+## `hardcoded-token-decimals` (Medium)
+
+**Status:** Phase 3
+
+**What it detects**
+
+Inside `#[contractimpl]` methods that call a token client built from a caller-supplied or stored `Address` (e.g. `TokenClient::new(&env, &token)`), arithmetic that scales by a fixed decimal factor — literals such as `10_000_000`, `1e7`, `10_i128.pow(7)`, `10i128.pow(18)`, or a `const` resolving to one of them — used in a multiplication or division, when `decimals()` is never read in that function.
+
+**Why it matters**
+
+Stellar assets use 7 decimals, but SEP-41 tokens can declare any `decimals()`. A contract that hardcodes `10^7` (or any other fixed factor) against a token passed in as an `Address` misprices swaps and computes wrong fee amounts for 6- or 18-decimal tokens — a correctness and fund-safety bug. Read `TokenClient::decimals()` and scale with it instead.
+
+**Limitations**
+
+- Only flags literals (and same-file `const`s) in multiplication/division; scaling factors computed at runtime are not tracked.
+- Any `decimals()` call anywhere in the function body clears the finding, even if it is not used to derive the scale factor.
+- Token clients built from addresses obtained indirectly (e.g. via a helper function) are not recognized.
+
+**Fixture:** `test-contracts/token-decimals-vulnerable/`, `test-contracts/token-decimals-safe/`
+
+---
+
+## `no-withdraw-path` (Medium)
+
+**Status:** Phase 3
+
+**What it detects**
+
+A whole-crate check: if the crate contains at least one `#[contractimpl]` function that transfers tokens **into** `env.current_contract_address()` (e.g. `transfer(&x, &env.current_contract_address(), ..)` or `transfer_from(.., &env.current_contract_address(), ..)`) and **no** function anywhere in the crate transfers tokens **out** of it (token `transfer` with `current_contract_address()` as the source, SAC `mint`/`burn`-based redemption, or `deployer()`-style payouts), the check reports once on the first inflow function.
+
+**Why it matters**
+
+Funds sent into a contract with no reachable outflow are locked permanently. A typical cause is a refactor that removes `withdraw` / `claim` / `refund`, or an escrow whose release function was never written. Because it is a whole-contract property, no per-function check can see it.
+
+**Limitations**
+
+- Outflow detection is syntactic: transfers routed through helper functions or indirect address bindings may not be recognized, producing a false positive.
+- Only recognizes the standard token `transfer`/`transfer_from` shapes and `current_contract_address()` as the source; custom payout mechanisms are not tracked.
+- Reported once per crate, on the first inflow function, rather than per inflow site.
+
+**Fixture:** `test-contracts/withdraw-path-vulnerable/`, `test-contracts/withdraw-path-safe/`

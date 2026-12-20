@@ -221,6 +221,57 @@ impl<'ast> Visit<'ast> for GuardScan {
     }
 }
 
+/// A token transfer call found in a function body, together with the expressions that
+/// supply its source and recipient addresses.
+///
+/// Shared with the whole-crate `no-withdraw-path` check so that inflow/outflow detection
+/// reuses the same notion of a "transfer-like call" as `self-transfer`.
+#[derive(Debug, Clone)]
+pub struct TransferCall {
+    /// Name of the called method, e.g. `transfer`, `transfer_from`, `safe_transfer`.
+    pub method: String,
+    /// Expression naming the token source (sender), if the call has one.
+    pub from: Option<Expr>,
+    /// Expression naming the token recipient, if the call has one.
+    pub to: Option<Expr>,
+}
+
+/// Returns true if `name` looks like a token transfer method (`transfer`, `transfer_from`,
+/// `safe_transfer`, `transfer_to`, ...), excluding ownership/admin handovers.
+pub fn is_transfer_call_name(name: &str) -> bool {
+    is_transfer_like_name(name)
+}
+
+/// Collect every transfer-like method call in `block` along with its source/recipient
+/// arguments. `transfer`-style calls take `(to, amount)`; `transfer_from`-style calls take
+/// `(from, to, amount)`.
+pub fn collect_transfer_calls(block: &syn::Block) -> Vec<TransferCall> {
+    let mut v = TransferCallScan::default();
+    v.visit_block(block);
+    v.calls
+}
+
+#[derive(Default)]
+struct TransferCallScan {
+    calls: Vec<TransferCall>,
+}
+
+impl<'ast> Visit<'ast> for TransferCallScan {
+    fn visit_expr_method_call(&mut self, i: &'ast syn::ExprMethodCall) {
+        let method = i.method.to_string();
+        if is_transfer_like_name(&method) {
+            let args: Vec<Expr> = i.args.iter().cloned().collect();
+            let (from, to) = if method.contains("from") {
+                (args.first().cloned(), args.get(1).cloned())
+            } else {
+                (None, args.first().cloned())
+            };
+            self.calls.push(TransferCall { method, from, to });
+        }
+        visit::visit_expr_method_call(self, i);
+    }
+}
+
 /// Extract the first argument of an `assert!`/`require!`/`panic!` macro (everything up to the
 /// first top-level comma) as an expression so its embedded comparison can be inspected.
 fn first_macro_arg(tokens: &proc_macro2::TokenStream) -> Option<syn::Expr> {

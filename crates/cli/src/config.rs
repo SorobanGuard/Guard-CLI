@@ -124,6 +124,61 @@ pub fn resolve(
     load(scan_path)
 }
 
+/// Resolve the config to use for a multi-path scan.
+///
+/// A multi-path scan applies a single config to every path. Precedence is
+/// the same as [`resolve`]: an explicit `--config <PATH>` wins and skips
+/// discovery; `--no-config` disables discovery entirely. Otherwise config
+/// discovery runs from the **first** scan path only, so the nearest
+/// `soroban-guard.toml` to that path wins for the whole scan.
+///
+/// Returns the resolved config, the config file it came from (if any), and
+/// a list of human-readable notes for paths whose own nearest config differs
+/// from the one chosen — intended for reporting under `--verbose`. Notes are
+/// only produced when discovery ran (i.e. neither `--config` nor
+/// `--no-config` was given) and there is more than one path.
+pub fn resolve_for_paths(
+    scan_paths: &[PathBuf],
+    explicit: Option<&Path>,
+    no_config: bool,
+) -> Result<(Option<GuardConfig>, Option<PathBuf>, Vec<String>), String> {
+    let Some(first) = scan_paths.first() else {
+        return Ok((None, None, Vec::new()));
+    };
+    let (cfg, used) = resolve(first, explicit, no_config)?;
+
+    let mut notes = Vec::new();
+    if explicit.is_none() && !no_config && scan_paths.len() > 1 {
+        for path in &scan_paths[1..] {
+            let other = find_config_path(path);
+            if other != used {
+                match (&used, &other) {
+                    (Some(used), Some(other)) => notes.push(format!(
+                        "{}: nearest config {} differs from {} used for the scan; using {}",
+                        path.display(),
+                        other.display(),
+                        used.display(),
+                        used.display()
+                    )),
+                    (Some(used), None) => notes.push(format!(
+                        "{}: no config found; using {}",
+                        path.display(),
+                        used.display()
+                    )),
+                    (None, Some(other)) => notes.push(format!(
+                        "{}: nearest config {} ignored; no config used for the scan",
+                        path.display(),
+                        other.display()
+                    )),
+                    (None, None) => {}
+                }
+            }
+        }
+    }
+
+    Ok((cfg, used, notes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,6 +361,57 @@ mod tests {
 
         let err = load(&root).unwrap_err();
         assert!(err.contains("soroban-guard.toml"), "{err}");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resolve_for_paths_uses_the_first_paths_config_and_notes_differences() {
+        let root = temp_root("multi");
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+        fs::write(root.join("a/soroban-guard.toml"), "[scan]\nmin_severity = \"low\"\n").unwrap();
+        fs::write(root.join("b/soroban-guard.toml"), "[scan]\nmin_severity = \"high\"\n").unwrap();
+
+        let paths = vec![root.join("a"), root.join("b")];
+        let (cfg, used, notes) = resolve_for_paths(&paths, None, false).unwrap();
+        assert_eq!(cfg.unwrap().scan.min_severity.as_deref(), Some("low"));
+        assert_eq!(used, Some(root.join("a/soroban-guard.toml")));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("b"), "{notes:?}");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resolve_for_paths_emits_no_notes_for_a_single_path() {
+        let root = temp_root("multi-single");
+        fs::write(root.join("soroban-guard.toml"), "[scan]\n").unwrap();
+
+        let paths = vec![root.clone()];
+        let (cfg, used, notes) = resolve_for_paths(&paths, None, false).unwrap();
+        assert!(cfg.is_some());
+        assert_eq!(used, Some(root.join("soroban-guard.toml")));
+        assert!(notes.is_empty(), "{notes:?}");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resolve_for_paths_honors_explicit_config_without_notes() {
+        let root = temp_root("multi-explicit");
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+        fs::write(root.join("a/soroban-guard.toml"), "[scan]\n").unwrap();
+        fs::write(root.join("b/soroban-guard.toml"), "[scan]\n").unwrap();
+        let explicit = root.join("shared.toml");
+        fs::write(&explicit, "[scan]\nmin_severity = \"high\"\n").unwrap();
+
+        let paths = vec![root.join("a"), root.join("b")];
+        let (cfg, used, notes) = resolve_for_paths(&paths, Some(&explicit), false).unwrap();
+        assert_eq!(cfg.unwrap().scan.min_severity.as_deref(), Some("high"));
+        assert_eq!(used, Some(explicit));
+        assert!(notes.is_empty(), "{notes:?}");
 
         fs::remove_dir_all(root).unwrap();
     }
