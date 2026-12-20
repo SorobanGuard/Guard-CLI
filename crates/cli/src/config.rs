@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 pub struct GuardConfig {
     pub scan: ScanConfig,
     pub checks: ChecksConfig,
+    pub rules: RulesConfig,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -41,6 +42,108 @@ pub struct ChecksConfig {
 pub struct SensitiveNamesConfig {
     /// Extra function names added to the built-in `SENSITIVE_NAMES` list.
     pub extra: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RulesConfig {
+    /// User-defined rules forbidding specific calls or paths.
+    pub forbid: Vec<ForbidRule>,
+}
+
+/// A single `[[rules.forbid]]` entry.
+///
+/// Deliberately tiny: a rule matches either a method name (optionally
+/// narrowed by receiver text) or a path prefix, optionally restricted to a
+/// set of file globs. Anything richer belongs in a real check.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ForbidRule {
+    /// Rule identifier; reported as `custom/<id>`.
+    pub id: String,
+    /// Severity: "high" | "medium" | "low".
+    pub severity: String,
+    /// Method name to forbid (mutually exclusive with `path`).
+    pub method: Option<String>,
+    /// Path prefix to forbid (mutually exclusive with `method`).
+    pub path: Option<String>,
+    /// Human-readable message attached to each finding.
+    pub message: String,
+    /// Optional globs restricting which files the rule applies to.
+    pub paths: Vec<String>,
+    /// Optional receiver text the method call must be made on.
+    pub receiver: Option<String>,
+}
+
+impl ForbidRule {
+    /// The check name this rule reports under: `custom/<id>`.
+    pub fn check_name(&self) -> String {
+        format!("custom/{}", self.id)
+    }
+}
+
+/// Validate the user-defined forbid rules, returning an error string (for
+/// exit-2 reporting) on the first problem found.
+pub fn validate_forbid_rules(rules: &[ForbidRule]) -> Result<(), String> {
+    let mut seen: Vec<&str> = Vec::with_capacity(rules.len());
+    for (idx, rule) in rules.iter().enumerate() {
+        let label = if rule.id.trim().is_empty() {
+            format!("rules.forbid[{idx}]")
+        } else {
+            format!("rules.forbid[{idx}] (id = {:?})", rule.id)
+        };
+
+        if rule.id.trim().is_empty() {
+            return Err(format!("{label}: `id` must not be empty"));
+        }
+        if seen.contains(&rule.id.as_str()) {
+            return Err(format!("{label}: duplicate rule id {:?}", rule.id));
+        }
+        seen.push(rule.id.as_str());
+
+        match rule.severity.as_str() {
+            "high" | "medium" | "low" => {}
+            other => {
+                return Err(format!(
+                    "{label}: `severity` must be one of \"high\", \"medium\", \"low\" (got {other:?})"
+                ));
+            }
+        }
+
+        let has_method = rule.method.as_deref().is_some_and(|m| !m.trim().is_empty());
+        let has_path = rule.path.as_deref().is_some_and(|p| !p.trim().is_empty());
+        if rule.method.is_some() && !has_method {
+            return Err(format!("{label}: `method` must not be empty"));
+        }
+        if rule.path.is_some() && !has_path {
+            return Err(format!("{label}: `path` must not be empty"));
+        }
+        match (has_method, has_path) {
+            (true, true) => {
+                return Err(format!(
+                    "{label}: specify exactly one of `method` or `path`, not both"
+                ));
+            }
+            (false, false) => {
+                return Err(format!("{label}: must specify one of `method` or `path`"));
+            }
+            _ => {}
+        }
+
+        if rule.message.trim().is_empty() {
+            return Err(format!("{label}: `message` must not be empty"));
+        }
+
+        for pattern in &rule.paths {
+            if pattern.trim().is_empty() {
+                return Err(format!("{label}: `paths` entries must not be empty"));
+            }
+            if let Err(e) = glob::Pattern::new(pattern) {
+                return Err(format!("{label}: invalid glob pattern {pattern:?}: {e}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Search upward from `scan_path` for the nearest `soroban-guard.toml`.
@@ -100,6 +203,8 @@ pub fn load_from_path(config_path: &Path) -> Result<(Option<GuardConfig>, Option
     let raw = std::fs::read_to_string(config_path)
         .map_err(|e| format!("could not read {}: {e}", config_path.display()))?;
     let cfg: GuardConfig = toml::from_str(&raw)
+        .map_err(|e| format!("{}: {e}", config_path.display()))?;
+    validate_forbid_rules(&cfg.rules.forbid)
         .map_err(|e| format!("{}: {e}", config_path.display()))?;
     Ok((Some(cfg), Some(config_path.to_path_buf())))
 }
@@ -306,6 +411,135 @@ mod tests {
 
         let err = load(&root).unwrap_err();
         assert!(err.contains("soroban-guard.toml"), "{err}");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn parses_forbid_rules() {
+        let root = temp_root("forbid-ok");
+        fs::write(
+            root.join("soroban-guard.toml"),
+            r#"
+[[rules.forbid]]
+id = "no-prng"
+severity = "high"
+method = "prng"
+message = "env.prng() is banned in this repo"
+paths = ["src/lottery.rs", "src/**/*.rs"]
+receiver = "env"
+
+[[rules.forbid]]
+id = "no-hashmap"
+severity = "low"
+path = "std::collections::HashMap"
+message = "use BTreeMap instead"
+"#,
+        )
+        .unwrap();
+
+        let (cfg, _) = load(&root).unwrap();
+        let rules = cfg.unwrap().rules.forbid;
+        assert_eq!(rules.len(), 2);
+
+        assert_eq!(rules[0].id, "no-prng");
+        assert_eq!(rules[0].check_name(), "custom/no-prng");
+        assert_eq!(rules[0].severity, "high");
+        assert_eq!(rules[0].method.as_deref(), Some("prng"));
+        assert!(rules[0].path.is_none());
+        assert_eq!(rules[0].receiver.as_deref(), Some("env"));
+        assert_eq!(rules[0].paths, vec!["src/lottery.rs", "src/**/*.rs"]);
+
+        assert_eq!(rules[1].id, "no-hashmap");
+        assert_eq!(rules[1].path.as_deref(), Some("std::collections::HashMap"));
+        assert!(rules[1].method.is_none());
+        assert!(rules[1].paths.is_empty());
+        assert!(rules[1].receiver.is_none());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn forbid_rules_default_to_empty() {
+        let root = temp_root("forbid-empty");
+        fs::write(root.join("soroban-guard.toml"), "[scan]\n").unwrap();
+
+        let (cfg, _) = load(&root).unwrap();
+        assert!(cfg.unwrap().rules.forbid.is_empty());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn forbid_rule_validation_rejects_bad_rules() {
+        let base = ForbidRule {
+            id: "r".to_string(),
+            severity: "high".to_string(),
+            method: Some("prng".to_string()),
+            path: None,
+            message: "banned".to_string(),
+            paths: Vec::new(),
+            receiver: None,
+        };
+        assert!(validate_forbid_rules(&[base.clone()]).is_ok());
+
+        let mut empty_id = base.clone();
+        empty_id.id = "  ".to_string();
+        assert!(validate_forbid_rules(&[empty_id]).unwrap_err().contains("id"));
+
+        let mut bad_sev = base.clone();
+        bad_sev.severity = "critical".to_string();
+        assert!(validate_forbid_rules(&[bad_sev]).unwrap_err().contains("severity"));
+
+        let mut both = base.clone();
+        both.path = Some("src/lib.rs".to_string());
+        assert!(validate_forbid_rules(&[both]).unwrap_err().contains("exactly one"));
+
+        let mut neither = base.clone();
+        neither.method = None;
+        assert!(validate_forbid_rules(&[neither]).unwrap_err().contains("must specify one"));
+
+        let mut empty_message = base.clone();
+        empty_message.message = "".to_string();
+        assert!(validate_forbid_rules(&[empty_message]).unwrap_err().contains("message"));
+
+        let dup = validate_forbid_rules(&[base.clone(), base.clone()]).unwrap_err();
+        assert!(dup.contains("duplicate"), "{dup}");
+    }
+
+    #[test]
+    fn forbid_rule_validation_rejects_invalid_globs() {
+        let rule = ForbidRule {
+            id: "r".to_string(),
+            severity: "medium".to_string(),
+            method: Some("prng".to_string()),
+            path: None,
+            message: "banned".to_string(),
+            paths: vec!["src/[unclosed.rs".to_string()],
+            receiver: None,
+        };
+        let err = validate_forbid_rules(&[rule]).unwrap_err();
+        assert!(err.contains("invalid glob"), "{err}");
+    }
+
+    #[test]
+    fn load_reports_an_invalid_forbid_rule_as_an_error() {
+        let root = temp_root("forbid-bad");
+        fs::write(
+            root.join("soroban-guard.toml"),
+            r#"
+[[rules.forbid]]
+id = "no-prng"
+severity = "urgent"
+method = "prng"
+message = "banned"
+"#,
+        )
+        .unwrap();
+
+        let err = load(&root).unwrap_err();
+        assert!(err.contains("soroban-guard.toml"), "{err}");
+        assert!(err.contains("severity"), "{err}");
 
         fs::remove_dir_all(root).unwrap();
     }
