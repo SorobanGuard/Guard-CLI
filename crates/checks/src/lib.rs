@@ -126,10 +126,129 @@ pub struct Finding {
     pub suggestion: Option<String>,
 }
 
+/// Stable rule ids, `(id, current check name)`.
+///
+/// **Allocation policy** (see CONTRIBUTING.md): append-only. A new check takes
+/// the next free number; ids are never reused, renumbered or reassigned, even
+/// when a check is renamed (the id keeps pointing at the renamed check) or
+/// removed (its id is retired). Suppressions, `[checks] disabled`, baselines
+/// and SARIF alert history can therefore rely on the id across renames.
+pub const RULE_IDS: &[(&str, &str)] = &[
+    ("SG001", "missing-require-auth"),
+    ("SG002", "auth-after-storage-write"),
+    ("SG003", "unchecked-arithmetic"),
+    ("SG004", "unprotected-admin"),
+    ("SG005", "unsafe-storage-patterns"),
+    ("SG006", "missing-ttl-extension"),
+    ("SG007", "forbidden-std-imports"),
+    ("SG008", "hardcoded-address"),
+    ("SG009", "unsafe-cross-contract-input"),
+    ("SG010", "missing-contract-annotation"),
+    ("SG011", "delegate-call-risk"),
+    ("SG012", "integer-division-truncation"),
+    ("SG013", "missing-event-emission"),
+    ("SG014", "symbol-key-collision"),
+    ("SG015", "self-transfer"),
+    ("SG016", "missing-zero-address-check"),
+    ("SG017", "mutable-global-state"),
+    ("SG018", "re-initialization-risk"),
+    ("SG019", "unchecked-invoke-return"),
+    ("SG020", "missing-balance-check"),
+    ("SG021", "unbounded-vec-growth"),
+    ("SG022", "unsafe-randomness"),
+    ("SG023", "unchecked-divisor"),
+    ("SG024", "panic-in-contract"),
+    ("SG025", "unprotected-upgrade"),
+    ("SG026", "unprotected-token-mint"),
+    ("SG027", "unprotected-contract-deployment"),
+    ("SG028", "unchecked-token-amount"),
+    ("SG029", "large-loop"),
+    ("SG030", "missing-nonce"),
+    ("SG031", "uninitialized-storage-read"),
+    ("SG032", "reentrancy-risk"),
+    ("SG033", "missing-event-for-admin-change"),
+    ("SG034", "missing-input-length-bound"),
+];
+
+/// Stable rule id (`SG001`, ...) for a current check name.
+pub fn rule_id_for(name: &str) -> Option<&'static str> {
+    RULE_IDS.iter().find(|(_, n)| *n == name).map(|(id, _)| *id)
+}
+
 /// A static analyzer check implemented against a parsed `syn::File`.
 pub trait Check {
     fn name(&self) -> &str;
     fn run(&self, file: &File, source: &str) -> Vec<Finding>;
+
+    /// Stable short rule id (`SG001`, ...) from [`RULE_IDS`]. Custom checks not
+    /// in the table return an empty string.
+    fn id(&self) -> &'static str {
+        rule_id_for(self.name()).unwrap_or("")
+    }
+
+    /// Former names of this check. They keep working everywhere a check is
+    /// named (config, `--disable-check`, suppressions, `explain`) with a
+    /// deprecation warning, so a rename is not a breaking change. See the
+    /// removal policy in docs/configuration.md.
+    fn aliases(&self) -> &'static [&'static str] {
+        &[]
+    }
+}
+
+/// How a user-supplied check reference resolved.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedCheck {
+    /// Current check name.
+    pub name: String,
+    /// Set when the reference was a deprecated alias.
+    pub deprecated_alias: Option<String>,
+}
+
+/// Resolves a check reference given as a current name, a rule id (`SG001`,
+/// case-insensitive) or a deprecated alias. Returns `None` for unknown
+/// references.
+pub fn resolve_check_reference(reference: &str) -> Option<ResolvedCheck> {
+    let reference = reference.trim();
+    let checks = all_checks_base();
+    if let Some(check) = checks.iter().find(|c| c.name() == reference) {
+        return Some(ResolvedCheck { name: check.name().to_string(), deprecated_alias: None });
+    }
+    if let Some(check) = checks.iter().find(|c| !c.id().is_empty() && c.id().eq_ignore_ascii_case(reference)) {
+        return Some(ResolvedCheck { name: check.name().to_string(), deprecated_alias: None });
+    }
+    checks
+        .iter()
+        .find(|c| c.aliases().contains(&reference))
+        .map(|c| ResolvedCheck {
+            name: c.name().to_string(),
+            deprecated_alias: Some(reference.to_string()),
+        })
+}
+
+/// Like [`resolve_check_reference`], printing `warning: check name 'old' is
+/// deprecated, use 'new'` to stderr the first time each alias is used in this
+/// process. Unknown references are returned unchanged so callers keep their
+/// own unknown-name handling.
+pub fn canonical_check_name(reference: &str) -> String {
+    match resolve_check_reference(reference) {
+        Some(ResolvedCheck { name, deprecated_alias: Some(alias) }) => {
+            warn_deprecated_alias_once(&alias, &name);
+            name
+        }
+        Some(resolved) => resolved.name,
+        None => reference.trim().to_string(),
+    }
+}
+
+fn warn_deprecated_alias_once(alias: &str, name: &str) {
+    use std::sync::{Mutex, OnceLock};
+    static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let warned = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut set) = warned.lock() {
+        if set.insert(alias.to_string()) {
+            eprintln!("warning: check name '{alias}' is deprecated, use '{name}'");
+        }
+    }
 }
 
 /// Group a flat findings slice by `file_path`.
@@ -239,6 +358,13 @@ fn ensure_unique_check_names(checks: &[Box<dyn Check + Send + Sync>]) {
         let name = check.name();
         assert!(names.insert(name), "duplicate check name: {name}");
     }
+    // Aliases must never shadow a current name or another alias, or a
+    // reference could resolve to two checks.
+    for check in checks {
+        for alias in check.aliases() {
+            assert!(names.insert(alias), "check alias collides with a name or alias: {alias}");
+        }
+    }
 }
 
 /// All checks executed by the analyzer (extend here as you add detectors).
@@ -272,6 +398,18 @@ mod registry_tests {
             .collect();
 
         assert_eq!(default_names, configured_names);
+    }
+
+    #[test]
+    fn every_default_check_has_a_unique_rule_id() {
+        use super::RULE_IDS;
+        use std::collections::HashSet;
+        let checks = default_checks();
+        let ids: Vec<_> = checks.iter().map(|c| c.id()).collect();
+        assert!(ids.iter().all(|id| !id.is_empty()), "every check needs an id in RULE_IDS");
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len());
+        let table_ids: HashSet<_> = RULE_IDS.iter().map(|(id, _)| *id).collect();
+        assert_eq!(table_ids.len(), RULE_IDS.len(), "RULE_IDS has a duplicate id");
     }
 
     #[test]
