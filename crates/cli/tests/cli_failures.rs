@@ -1,5 +1,6 @@
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn temporary_directory(label: &str) -> PathBuf {
@@ -107,5 +108,128 @@ fn no_config_flag_disables_discovery() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn files_from_stdin_scans_listed_files() {
+    let root = temporary_directory("files-from-stdin");
+    std::fs::create_dir_all(root.join("contract/src")).unwrap();
+    std::fs::write(root.join("contract/src/lib.rs"), "pub fn harmless() {}\n").unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_soroban-guard"))
+        .args(["scan", "--files-from", "-"])
+        .current_dir(&root)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"contract/src/lib.rs\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn files_from_file_scans_listed_files() {
+    let root = temporary_directory("files-from-file");
+    std::fs::create_dir_all(root.join("contract/src")).unwrap();
+    std::fs::write(root.join("contract/src/lib.rs"), "pub fn harmless() {}\n").unwrap();
+    let list = root.join("files.txt");
+    std::fs::write(&list, "contract/src/lib.rs\n").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_soroban-guard"))
+        .args(["scan", "--files-from", list.to_str().unwrap()])
+        .current_dir(&root)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn files_from_null_separated_entries_are_scanned() {
+    let root = temporary_directory("files-from-null");
+    std::fs::create_dir_all(root.join("contract/src")).unwrap();
+    std::fs::write(root.join("contract/src/lib.rs"), "pub fn harmless() {}\n").unwrap();
+    std::fs::write(root.join("contract/src/other.rs"), "pub fn also_harmless() {}\n").unwrap();
+    let list = root.join("files.nul");
+    std::fs::write(&list, b"contract/src/lib.rs\0contract/src/other.rs\0").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_soroban-guard"))
+        .args(["scan", "--files-from", list.to_str().unwrap(), "--null"])
+        .current_dir(&root)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn files_from_ignores_non_rust_entries() {
+    let root = temporary_directory("files-from-non-rust");
+    std::fs::create_dir_all(root.join("contract/src")).unwrap();
+    std::fs::write(root.join("contract/src/lib.rs"), "pub fn harmless() {}\n").unwrap();
+    std::fs::write(root.join("README.md"), "# docs\n").unwrap();
+    let list = root.join("files.txt");
+    std::fs::write(&list, "README.md\ncontract/src/lib.rs\n").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_soroban-guard"))
+        .args(["scan", "--files-from", list.to_str().unwrap()])
+        .current_dir(&root)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn files_from_nonexistent_entry_exits_two() {
+    let root = temporary_directory("files-from-missing-entry");
+    std::fs::create_dir_all(root.join("contract/src")).unwrap();
+    std::fs::write(root.join("contract/src/lib.rs"), "pub fn harmless() {}\n").unwrap();
+    let list = root.join("files.txt");
+    std::fs::write(&list, "contract/src/lib.rs\ncontract/src/missing.rs\n").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_soroban-guard"))
+        .args(["scan", "--files-from", list.to_str().unwrap()])
+        .current_dir(&root)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("contract/src/missing.rs"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn files_from_missing_list_file_exits_two() {
+    let root = temporary_directory("files-from-missing-list");
+    std::fs::create_dir_all(root.join("contract/src")).unwrap();
+    std::fs::write(root.join("contract/src/lib.rs"), "pub fn harmless() {}\n").unwrap();
+    let missing = root.join("absent.txt");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_soroban-guard"))
+        .args(["scan", "--files-from", missing.to_str().unwrap()])
+        .current_dir(&root)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains(&missing.display().to_string()));
     std::fs::remove_dir_all(root).unwrap();
 }

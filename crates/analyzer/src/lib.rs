@@ -759,14 +759,40 @@ fn file_label(path: &Path, root: &Path) -> String {
 /// lists every check that panicked during the scan (see [`CheckPanicReport`]).
 ///
 /// This is library API for callers that already have a file list (a pre-commit hook
-/// scanning staged files, an editor integration). The `soroban-guard` CLI does not call
-/// it; it goes through [`scan_directory_with_checks`]. `tests/scan_files_api.rs`
-/// exercises it through the public interface.
+/// scanning staged files, an editor integration). The `soroban-guard` CLI's
+/// `--files-from` option goes through [`scan_files_with_checks`] so it can honour
+/// `--config`-selected checks. `tests/scan_files_api.rs` exercises it through the
+/// public interface.
 pub fn scan_files(
     paths: &[PathBuf],
     root: &Path,
     excludes: &[String],
     includes: &[String],
+) -> Result<(Vec<Finding>, usize, usize, Vec<ScanError>), ScanError> {
+    let checks = default_checks();
+    scan_files_with_checks(paths, root, excludes, includes, &checks)
+}
+
+/// Like [`scan_files`] but runs `checks` instead of [`default_checks`].
+///
+/// Applies the same per-file filter as [`scan_directory`] via [`classify_rust_path`]:
+/// non-`.rs` paths and paths matching an exclude glob (or, when `includes` is non-empty,
+/// not matching any include glob) are dropped; files carrying a generated-file header are
+/// counted in `files_skipped` and not scanned. Findings are deduplicated before returning.
+///
+/// `root` is used to compute the relative label matched against the globs and shown in
+/// findings. Paths with a `target` or `.git` component below `root` are skipped, the same
+/// skip-list [`scan_directory`]'s walk applies (see [`is_ignored_path`]). A path that
+/// cannot be read is reported on stderr and skipped rather than failing the call.
+///
+/// Returns `(findings, files_scanned, files_skipped, check_panics)` where `check_panics`
+/// lists every check that panicked during the scan (see [`CheckPanicReport`]).
+pub fn scan_files_with_checks(
+    paths: &[PathBuf],
+    root: &Path,
+    excludes: &[String],
+    includes: &[String],
+    checks: &[Box<dyn Check + Send + Sync>],
 ) -> Result<(Vec<Finding>, usize, usize, Vec<ScanError>), ScanError> {
     let root = canonicalize_root(root)?;
     let exclude_patterns = compile_globs(excludes)?;
@@ -792,12 +818,11 @@ pub fn scan_files(
     }
 
     let files_scanned = selected.len();
-    let checks = default_checks();
 
     let (collected, panics): (Vec<Vec<Finding>>, Vec<Vec<ScanError>>) = collect_scan_results(
         selected
             .par_iter()
-            .map(|path| run_checks_for_file(path, &root, &checks))
+            .map(|path| run_checks_for_file(path, &root, checks))
             .collect(),
     )?
     .into_iter()
@@ -1118,6 +1143,34 @@ mod tests {
         let (_, files_scanned, _, _) =
             scan_files(&[included], &root, &[], &["src/other*.rs".to_string()]).unwrap();
         assert_eq!(files_scanned, 0);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn scan_files_with_checks_uses_the_supplied_checks() {
+        let root = std::env::temp_dir().join(format!(
+            "soroban-guard-scan-files-checks-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("src")).unwrap();
+        let file = root.join("src/lib.rs");
+        fs::write(&file, "pub fn f() {}").unwrap();
+
+        let checks: Vec<Box<dyn soroban_guard_checks::Check + Send + Sync>> =
+            vec![Box::new(OkCheck)];
+        let (findings, files_scanned, files_skipped, check_panics) =
+            scan_files_with_checks(&[file], &root, &[], &[], &checks).unwrap();
+
+        assert_eq!(files_scanned, 1);
+        assert_eq!(files_skipped, 0);
+        assert!(check_panics.is_empty());
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].check_name, "ok-check");
 
         fs::remove_dir_all(root).unwrap();
     }

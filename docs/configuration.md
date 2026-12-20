@@ -49,7 +49,39 @@ disabled = ["unsafe-randomness", "reentrancy"]
 # `unprotected-upgrade`, `unprotected-token-mint`, and
 # `unprotected-contract-deployment`.
 extra = ["drain", "sweep", "rescue_funds"]
+
+# Per-check behavioural options. Each check that supports options gets its own
+# `[checks.<check-name>]` table, where `<check-name>` is the name printed by
+# `soroban-guard list-checks`. Unknown keys inside such a table are an error
+# naming the check.
+[checks.large-loop]
+# Maximum number of iterations a loop may have before it is reported.
+max_iterations = 64
+
+[checks.missing-input-length-bound]
+# Whether a missing input length bound is reported at all.
+require_length_bound = true
 ```
+
+### Per-check option tables
+
+Some checks embed policy thresholds that projects legitimately differ on.
+Those thresholds are configurable through a `[checks.<check-name>]` table,
+keyed by the check's `list-checks` name. Options are behavioural only —
+enabling/disabling a check stays with `[checks] disabled`, and severity
+overrides are not part of this table.
+
+- Every option key is validated against the check's known options. An unknown
+  key (for example `[checks.large-loop] max_iter = 64`) is a malformed config:
+  the scan exits `2` with an error naming the check and the offending key.
+- A `[checks.<check-name>]` table for a check that has no options is also an
+  error, naming the check.
+- Run `soroban-guard check-config` to validate the whole file — including all
+  per-check tables — without scanning anything. It exits `0` when the config is
+  valid and `2` with the offending key otherwise.
+- Each check's supported options are documented in `docs/checks.md` and in
+  `soroban-guard explain <check-name>`.
+=======
 
 ## Field reference
 
@@ -59,6 +91,9 @@ extra = ["drain", "sweep", "rescue_funds"]
 | `[scan] min_severity` | `"high"` \| `"medium"` \| `"low"` | unset | Same as `--fail-on`: exit `1` when a finding at or above this severity is present. |
 | `[checks] disabled` | list of strings | `[]` | Check names to skip, merged with any `--disable-check` flags. Unknown names cause the scan to exit `2`. |
 | `[checks.sensitive_names] extra` | list of strings | `[]` | Additional function-name patterns treated as privileged/admin-like, appended to the built-in list used **only** by `unprotected-admin`. Other checks (`missing-zero-address-check`, `unprotected-upgrade`, `unprotected-token-mint`, `unprotected-contract-deployment`) maintain their own separate hardcoded lists and are not affected by this option. |
+| `[checks.<check-name>]` | table | unset | Check-specific behavioural options, keyed by the check's `list-checks` name. Unknown keys, or a table for a check with no options, cause the scan to exit `2` naming the check. See `docs/checks.md` and `explain` for the options each check accepts. |
+| `[checks.large-loop] max_iterations` | integer | `32` | Maximum number of iterations a loop may have before `large-loop` reports it. |
+| `[checks.missing-input-length-bound] require_length_bound` | bool | `true` | When `false`, `missing-input-length-bound` no longer requires a length bound on inputs. |
 
 ## Example
 
@@ -94,4 +129,24 @@ min_severity = "medium"
 ```bash
 soroban-guard scan            # scans contracts/token
 soroban-guard scan other/dir  # the argument wins over [scan] path
+```
+
+To relax a check's built-in threshold, add a per-check table and validate it
+before scanning:
+
+```toml
+[checks.large-loop]
+max_iterations = 64
+```
+
+```bash
+soroban-guard check-config    # exits 0 if the tables are valid, 2 otherwise
+soroban-guard scan .
+```
+
+A typo in a per-check table is rejected rather than ignored:
+
+```toml
+[checks.large-loop]
+max_iter = 64   # error: unknown option `max_iter` for check `large-loop`
 ```

@@ -1,6 +1,7 @@
 //! `soroban-guard.toml` configuration file support.
 
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Top-level config file structure.
@@ -34,6 +35,14 @@ pub struct ChecksConfig {
     /// Check names to skip.
     pub disabled: Vec<String>,
     pub sensitive_names: SensitiveNamesConfig,
+    /// Per-check behavioural options, keyed by check name, e.g.
+    /// `[checks.large-loop] max_iterations = 64`.
+    ///
+    /// Parsed into a generic JSON value here; each check validates its own
+    /// keys (see [`resolve_check_options`]) so an unknown key is reported as
+    /// an error naming the check.
+    #[serde(flatten)]
+    pub options: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -41,6 +50,100 @@ pub struct ChecksConfig {
 pub struct SensitiveNamesConfig {
     /// Extra function names added to the built-in `SENSITIVE_NAMES` list.
     pub extra: Vec<String>,
+}
+
+/// Typed options for the `large-loop` check (`[checks.large-loop]`).
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LargeLoopOptions {
+    /// Maximum number of iterations a loop may have before it is flagged.
+    pub max_iterations: Option<u64>,
+}
+
+/// Typed options for the `missing-input-length-bound` check
+/// (`[checks.missing-input-length-bound]`).
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MissingInputLengthBoundOptions {
+    /// Whether a length-bound check on input parameters is required.
+    pub require_bound: Option<bool>,
+}
+
+/// Typed options for the `unchecked-arithmetic` check
+/// (`[checks.unchecked-arithmetic]`).
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UncheckedArithmeticOptions {
+    /// Extra "financial" names treated as sensitive by this check.
+    pub financial_names: Vec<String>,
+}
+
+/// Typed options for the `extend-ttl` check (`[checks.extend-ttl]`).
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExtendTtlOptions {
+    /// Maximum acceptable `extend_ttl` range, in ledgers.
+    pub max_range: Option<u64>,
+}
+
+/// Typed options for the `missing-topics` check (`[checks.missing-topics]`).
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MissingTopicsOptions {
+    /// Minimum number of topics required on an event.
+    pub min_topics: Option<u64>,
+}
+
+/// Resolve and validate the options table for a single check.
+///
+/// Returns `Ok(None)` when the check has no `[checks.<name>]` table. When a
+/// table is present it is deserialized into `T`; unknown keys (rejected by
+/// `deny_unknown_fields` on `T`) or wrong value types produce an error that
+/// names the check, so `check-config` can report it precisely.
+pub fn resolve_check_options<T>(checks: &ChecksConfig, check_name: &str) -> Result<Option<T>, String>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    let Some(value) = checks.options.get(check_name) else {
+        return Ok(None);
+    };
+    let parsed = T::deserialize(value.clone()).map_err(|e| {
+        format!("invalid options for check `{check_name}`: {e}")
+    })?;
+    Ok(Some(parsed))
+}
+
+/// Validate every `[checks.<name>]` table in `checks` against the known
+/// option schema for that check.
+///
+/// Tables for checks that have no documented options are rejected, naming
+/// the check. Returns the first error encountered.
+pub fn validate_check_options(checks: &ChecksConfig) -> Result<(), String> {
+    for name in checks.options.keys() {
+        match name.as_str() {
+            "large-loop" => {
+                resolve_check_options::<LargeLoopOptions>(checks, name)?;
+            }
+            "missing-input-length-bound" => {
+                resolve_check_options::<MissingInputLengthBoundOptions>(checks, name)?;
+            }
+            "unchecked-arithmetic" => {
+                resolve_check_options::<UncheckedArithmeticOptions>(checks, name)?;
+            }
+            "extend-ttl" => {
+                resolve_check_options::<ExtendTtlOptions>(checks, name)?;
+            }
+            "missing-topics" => {
+                resolve_check_options::<MissingTopicsOptions>(checks, name)?;
+            }
+            other => {
+                return Err(format!(
+                    "unknown check `{other}` in [checks.{other}]: no options are defined for this check"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Search upward from `scan_path` for the nearest `soroban-guard.toml`.
@@ -100,6 +203,8 @@ pub fn load_from_path(config_path: &Path) -> Result<(Option<GuardConfig>, Option
     let raw = std::fs::read_to_string(config_path)
         .map_err(|e| format!("could not read {}: {e}", config_path.display()))?;
     let cfg: GuardConfig = toml::from_str(&raw)
+        .map_err(|e| format!("{}: {e}", config_path.display()))?;
+    validate_check_options(&cfg.checks)
         .map_err(|e| format!("{}: {e}", config_path.display()))?;
     Ok((Some(cfg), Some(config_path.to_path_buf())))
 }
@@ -306,6 +411,76 @@ mod tests {
 
         let err = load(&root).unwrap_err();
         assert!(err.contains("soroban-guard.toml"), "{err}");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn per_check_options_are_parsed_and_resolved() {
+        let root = temp_root("check-options");
+        fs::write(
+            root.join("soroban-guard.toml"),
+            "[checks.large-loop]\nmax_iterations = 64\n",
+        )
+        .unwrap();
+
+        let (cfg, _) = load(&root).unwrap();
+        let cfg = cfg.unwrap();
+        let opts = resolve_check_options::<LargeLoopOptions>(&cfg.checks, "large-loop")
+            .unwrap()
+            .unwrap();
+        assert_eq!(opts.max_iterations, Some(64));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unknown_option_key_is_an_error_naming_the_check() {
+        let root = temp_root("check-options-unknown-key");
+        fs::write(
+            root.join("soroban-guard.toml"),
+            "[checks.large-loop]\nmax_iterations = 64\nbogus_key = true\n",
+        )
+        .unwrap();
+
+        let err = load(&root).unwrap_err();
+        assert!(err.contains("large-loop"), "{err}");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unknown_check_options_table_is_an_error_naming_the_check() {
+        let root = temp_root("check-options-unknown-check");
+        fs::write(
+            root.join("soroban-guard.toml"),
+            "[checks.not-a-real-check]\nfoo = 1\n",
+        )
+        .unwrap();
+
+        let err = load(&root).unwrap_err();
+        assert!(err.contains("not-a-real-check"), "{err}");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn disabled_and_sensitive_names_still_work_alongside_check_options() {
+        let root = temp_root("check-options-mixed");
+        fs::write(
+            root.join("soroban-guard.toml"),
+            "disabled = [\"large-loop\"]\n\n[checks.sensitive_names]\nextra = [\"transfer\"]\n\n[checks.large-loop]\nmax_iterations = 32\n",
+        )
+        .unwrap();
+
+        let (cfg, _) = load(&root).unwrap();
+        let cfg = cfg.unwrap();
+        assert_eq!(cfg.checks.disabled, vec!["large-loop".to_string()]);
+        assert_eq!(cfg.checks.sensitive_names.extra, vec!["transfer".to_string()]);
+        let opts = resolve_check_options::<LargeLoopOptions>(&cfg.checks, "large-loop")
+            .unwrap()
+            .unwrap();
+        assert_eq!(opts.max_iterations, Some(32));
 
         fs::remove_dir_all(root).unwrap();
     }

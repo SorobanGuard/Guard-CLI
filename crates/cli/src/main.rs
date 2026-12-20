@@ -4,7 +4,9 @@ use clap::{ArgGroup, CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, Shell};
 use colored::Colorize;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
-use soroban_guard_analyzer::{is_ignored_path, scan_directory_with_checks, ScanError};
+use soroban_guard_analyzer::{
+    is_ignored_path, scan_directory_with_checks, scan_files, ScanError,
+};
 use soroban_guard_checks::{default_checks, default_checks_with_config, Finding, Severity};
 use std::collections::HashSet;
 use std::fs;
@@ -28,7 +30,12 @@ enum Commands {
     /// Scan a directory tree for vulnerability patterns
     #[command(group(
         ArgGroup::new("output_format")
-            .args(["json", "sarif", "markdown"])
+            .args(["json", "sarif", "markdown", "ndjson"])
+            .multiple(false)
+    ))]
+    #[command(group(
+        ArgGroup::new("input_mode")
+            .args(["files_from", "watch"])
             .multiple(false)
     ))]
     Scan {
@@ -43,9 +50,18 @@ enum Commands {
         /// Print findings as a Markdown table
         #[arg(long)]
         markdown: bool,
-        /// Write output to a file instead of stdout (applies to --json, --sarif, and --markdown)
+        /// Print one JSON object per finding, followed by a summary line (newline-delimited JSON)
+        #[arg(long)]
+        ndjson: bool,
+        /// Write output to a file instead of stdout (applies to --json, --sarif, --markdown, and --ndjson)
         #[arg(long, requires = "output_format")]
         output: Option<PathBuf>,
+        /// Scan an explicit list of files read from FILE (`-` for stdin), one path per line
+        #[arg(long, value_name = "FILE")]
+        files_from: Option<PathBuf>,
+        /// Treat the --files-from input as NUL-separated instead of newline-separated
+        #[arg(long, requires = "files_from")]
+        null: bool,
         /// Suppress all output unless a finding meets the --fail-on threshold
         #[arg(long)]
         quiet: bool,
@@ -112,6 +128,7 @@ struct ScanOptions {
     json: bool,
     sarif: bool,
     markdown: bool,
+    ndjson: bool,
     output: Option<PathBuf>,
     quiet: bool,
     verbose: bool,
@@ -119,6 +136,9 @@ struct ScanOptions {
     exclude: Vec<String>,
     includes: Vec<String>,
     max_findings: usize,
+    /// Explicit list of files to scan (from `--files-from`). When `Some`, the
+    /// directory walk is skipped and only these files are analyzed.
+    files: Option<Vec<PathBuf>>,
 }
 
 /// Whether scan results should be printed. `--quiet` suppresses output only while the
@@ -135,14 +155,18 @@ fn run_scan(
     opts: &ScanOptions,
     active_checks: &[Box<dyn soroban_guard_checks::Check + Send + Sync>],
 ) -> i32 {
-    match scan_directory_with_checks(&opts.path, &opts.exclude, &opts.includes, active_checks) {
+    let scan_result = match &opts.files {
+        Some(files) => scan_files(files, &opts.exclude, &opts.includes, active_checks),
+        None => scan_directory_with_checks(&opts.path, &opts.exclude, &opts.includes, active_checks),
+    };
+    match scan_result {
         Ok((results, files_scanned, files_skipped, _check_panics)) => {
             let findings: Vec<Finding> = results.into_iter().flat_map(|r| r.findings).collect();
             let should_fail = findings.iter().any(|f| f.severity <= opts.fail_threshold);
 
             // Produce the serialized payload for the selected structured format,
             // then emit it via a single shared write-or-print path (Issue #430).
-            // All three formats use println! (trailing newline) as the convention.
+            // All formats use println! (trailing newline) as the convention.
             let structured_payload: Option<Result<String, String>> = if opts.json {
                 Some(
                     json_payload(&findings, files_scanned, files_skipped)
@@ -155,6 +179,11 @@ fn run_scan(
                 )
             } else if opts.markdown {
                 Some(Ok(render_markdown(&findings)))
+            } else if opts.ndjson {
+                Some(
+                    ndjson_payload(&findings, files_scanned, files_skipped)
+                        .map_err(|e| e.to_string()),
+                )
             } else {
                 None
             };
@@ -280,6 +309,63 @@ fn emit_setup_error(message: &str, use_json: bool) -> ! {
     std::process::exit(2)
 }
 
+/// Read an explicit list of file paths from `source` (`-` for stdin).
+///
+/// Entries are separated by NUL bytes when `null_separated` is true, otherwise by
+/// newlines. Blank entries are skipped. Relative paths are resolved against the
+/// current working directory. Non-`.rs` entries are ignored (reported when
+/// `verbose` is true); entries that do not exist are an error.
+fn read_files_from(
+    source: &Path,
+    null_separated: bool,
+    verbose: bool,
+) -> Result<Vec<PathBuf>, String> {
+    let raw = if source == Path::new("-") {
+        let mut buf = String::new();
+        io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("failed to read file list from stdin: {e}"))?;
+        buf
+    } else {
+        fs::read_to_string(source)
+            .map_err(|e| format!("failed to read file list {}: {e}", source.display()))?
+    };
+
+    let cwd = std::env::current_dir()
+        .map_err(|e| format!("failed to determine current directory: {e}"))?;
+
+    let entries: Vec<&str> = if null_separated {
+        raw.split('\0').collect()
+    } else {
+        raw.lines().collect()
+    };
+
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(entry);
+        let resolved = if path.is_absolute() {
+            path
+        } else {
+            cwd.join(path)
+        };
+        if !resolved.exists() {
+            return Err(format!("file listed in --files-from does not exist: {}", entry));
+        }
+        if resolved.extension().is_none_or(|ext| ext != "rs") {
+            if verbose {
+                eprintln!("note: ignoring non-Rust file `{}` from --files-from", entry);
+            }
+            continue;
+        }
+        files.push(resolved);
+    }
+    Ok(files)
+}
+
 /// Parse a `--fail-on` / `min_severity` string into a `Severity`.
 ///
 /// Returns `Ok(Severity)` for `"high"`, `"medium"`, or `"low"` (case-insensitive).
@@ -302,7 +388,10 @@ fn main() {
             json,
             sarif,
             markdown,
+            ndjson,
             output,
+            files_from,
+            null,
             quiet,
             no_color,
             verbose,
@@ -412,12 +501,22 @@ fn main() {
             let extra_sensitive = &cfg.checks.sensitive_names.extra;
             let active_checks = default_checks_with_config(&all_disabled, extra_sensitive);
 
+            // Resolve an explicit file list when `--files-from` was given.
+            let files = match &files_from {
+                Some(source) => match read_files_from(source, null, verbose) {
+                    Ok(list) => Some(list),
+                    Err(message) => emit_setup_error(&message, json),
+                },
+                None => None,
+            };
+
             // Build a ScanOptions struct to pass around cleanly.
             let opts = ScanOptions {
                 path: scan_path.clone(),
                 json,
                 sarif,
                 markdown,
+                ndjson,
                 output: output.clone(),
                 quiet,
                 verbose,
@@ -425,6 +524,7 @@ fn main() {
                 exclude: exclude.clone(),
                 includes: include.clone(),
                 max_findings,
+                files,
             };
 
             // Run the initial scan.
@@ -526,8 +626,13 @@ fn main() {
                             // format (--json / --sarif / --output).  Send to stderr so
                             // stdout stays clean for machine consumers.
                             let stdout_is_tty = std::io::stdout().is_terminal();
-                            let should_clear =
-                                !no_clear && !json && !sarif && output.is_none() && stdout_is_tty;
+                            let should_clear = !no_clear
+                                && !json
+                                && !sarif
+                                && !markdown
+                                && !ndjson
+                                && output.is_none()
+                                && stdout_is_tty;
                             if should_clear {
                                 eprint!("\x1B[2J\x1B[1;1H");
                                 let _ = io::stderr().flush();
@@ -681,12 +786,38 @@ fn build_sarif(findings: &[Finding], files_skipped: usize) -> serde_json::Value 
     let rules: Vec<serde_json::Value> = rule_severity
         .iter()
         .map(|(name, &sev)| {
+            let description = describe_rule(name);
+            let suggestion = check_meta(name).and_then(|m| m.suggestion);
+            let help_text = match suggestion {
+                Some(s) => format!("{description} Suggestion: {s}"),
+                None => description.to_string(),
+            };
+            let help_markdown = match suggestion {
+                Some(s) => format!("{description}\n\n**Suggestion:** {s}"),
+                None => description.to_string(),
+            };
+            let mut tags = vec![
+                "security".to_string(),
+                "soroban".to_string(),
+                severity_label(sev).to_string(),
+            ];
+            if let Some(cwe) = check_meta(name).and_then(|m| m.cwe) {
+                tags.push(cwe.to_string());
+            }
             serde_json::json!({
                 "id": name,
-                "shortDescription": { "text": describe_rule(name) },
-                "fullDescription": { "text": describe_rule(name) },
+                "shortDescription": { "text": description },
+                "fullDescription": { "text": description },
                 "defaultConfiguration": { "level": severity_to_sarif_level(sev) },
-                "helpUri": "https://github.com/SorobanGuard/Guard-CLI"
+                "helpUri": "https://github.com/SorobanGuard/Guard-CLI",
+                "help": {
+                    "text": help_text,
+                    "markdown": help_markdown
+                },
+                "properties": {
+                    "security-severity": security_severity(sev),
+                    "tags": tags
+                }
             })
         })
         .collect();
@@ -739,6 +870,25 @@ fn severity_to_sarif_level(severity: Severity) -> &'static str {
     }
 }
 
+/// Lowercase severity label used in SARIF `properties.tags`.
+fn severity_label(severity: Severity) -> &'static str {
+    match severity {
+        Severity::High => "high",
+        Severity::Medium => "medium",
+        Severity::Low => "low",
+    }
+}
+
+/// GitHub Code Scanning `security-severity` score (0-10) for a severity level.
+/// High = 8.0, Medium = 5.0, Low = 3.0.
+fn security_severity(severity: Severity) -> &'static str {
+    match severity {
+        Severity::High => "8.0",
+        Severity::Medium => "5.0",
+        Severity::Low => "3.0",
+    }
+}
+
 /// Static metadata for a single built-in check.
 struct CheckMeta {
     /// `list-checks` name.
@@ -752,6 +902,10 @@ struct CheckMeta {
     /// Long-form explanation for `explain` (`explain_details`); `None` falls back to a
     /// generic string.
     long: Option<&'static str>,
+    /// Optional remediation hint surfaced in SARIF `help` and `explain`.
+    suggestion: Option<&'static str>,
+    /// Optional CWE identifier (e.g. `"CWE-862"`) surfaced in SARIF `properties.tags`.
+    cwe: Option<&'static str>,
 }
 
 /// Single source of truth for check metadata read by `describe_check`, `describe_rule`,
@@ -764,6 +918,8 @@ const CHECK_METADATA: &[CheckMeta] = &[
         short: "Missing env.require_auth() before storage writes",
         rule: "Method writes to storage without env.require_auth()",
         long: Some("Reports contract methods that mutate storage without calling require_auth or require_auth_for_args."),
+        suggestion: Some("Call env.require_auth() (or require_auth_for_args) before mutating storage."),
+        cwe: Some("CWE-862"),
     },
     CheckMeta {
         name: "unchecked-arithmetic",
@@ -771,6 +927,8 @@ const CHECK_METADATA: &[CheckMeta] = &[
         short: "Flags unchecked arithmetic on contract state (High / Medium / Low per operand)",
         rule: "Wrapping arithmetic operations may overflow",
         long: Some("Reports wrapping +, -, *, and compound arithmetic in contract methods; prefer checked_* or saturating_* APIs. Severity is computed per call site: High for financial-named operands (e.g. amount, balance, price), Low for index-named operands, Medium otherwise."),
+        suggestion: Some("Use checked_add/checked_sub/checked_mul or saturating_* and handle the result."),
+        cwe: Some("CWE-190"),
     },
     CheckMeta {
         name: "unprotected-admin",
@@ -778,6 +936,8 @@ const CHECK_METADATA: &[CheckMeta] = &[
         short: "Flags privileged entrypoints without auth",
         rule: "Sensitive admin entrypoints lack an authorization gate",
         long: Some("Reports public admin-like entrypoints such as set_owner, pause, migrate, or upgrade when they lack an auth gate."),
+        suggestion: Some("Gate the entrypoint with require_auth() on the stored admin address."),
+        cwe: Some("CWE-862"),
     },
     CheckMeta {
         name: "unsafe-storage-patterns",
@@ -785,6 +945,8 @@ const CHECK_METADATA: &[CheckMeta] = &[
         short: "Flags temporary storage and dynamic Symbol keys",
         rule: "Temporary storage or dynamic Symbol keys are risky",
         long: Some("Reports temporary storage mutations and dynamic Symbol keys that may expire unexpectedly or collide."),
+        suggestion: Some("Use persistent storage with explicit TTL extension and static Symbol keys."),
+        cwe: Some("CWE-664"),
     },
     CheckMeta {
         name: "missing-ttl-extension",
@@ -792,6 +954,8 @@ const CHECK_METADATA: &[CheckMeta] = &[
         short: "Flags persistent storage entries without TTL extension",
         rule: "Persistent entries may expire without TTL bump",
         long: Some("Reports persistent storage writes that do not extend TTL in the same function."),
+        suggestion: Some("Call extend_ttl on the persistent entry after writing it."),
+        cwe: Some("CWE-664"),
     },
     CheckMeta {
         name: "forbidden-std-imports",
@@ -799,6 +963,8 @@ const CHECK_METADATA: &[CheckMeta] = &[
         short: "Flags use of std in no_std Soroban contracts",
         rule: "Crate imports std which is forbidden in no_std contracts",
         long: Some("Reports std imports in Soroban contract files because deployable contracts must compile for no_std WASM."),
+        suggestion: Some("Replace std usage with core/alloc or soroban_sdk equivalents."),
+        cwe: Some("CWE-1104"),
     },
     CheckMeta {
         name: "hardcoded-address",
@@ -806,6 +972,8 @@ const CHECK_METADATA: &[CheckMeta] = &[
         short: "Flags hardcoded Stellar address literals",
         rule: "Contract contains a hardcoded Stellar address string",
         long: Some("Reports Stellar public-key-shaped string literals embedded directly in source."),
+        suggestion: Some("Pass addresses as parameters or read them from storage instead of hardcoding."),
+        cwe: Some("CWE-798"),
     },
     CheckMeta {
         name: "unsafe-cross-contract-input",
@@ -813,6 +981,8 @@ const CHECK_METADATA: &[CheckMeta] = &[
         short: "Flags unvalidated return values from cross-contract calls",
         rule: "Cross-contract call return value used without validation",
         long: Some("Reports invoke_contract return values stored directly without local validation."),
+        suggestion: Some("Validate cross-contract return values before trusting or storing them."),
+        cwe: Some("CWE-20"),
     },
     CheckMeta {
         name: "missing-contract-annotation",
@@ -820,6 +990,8 @@ const CHECK_METADATA: &[CheckMeta] = &[
         short: "Flags structs missing the #[contract] attribute",
         rule: "Struct missing #[contract] annotation",
         long: Some("Reports contractimpl blocks without a sibling struct annotated with #[contract]."),
+        suggestion: Some("Annotate the contract struct with #[contract]."),
+        cwe: None,
     },
     CheckMeta {
         name: "delegate-call-risk",
@@ -827,6 +999,8 @@ const CHECK_METADATA: &[CheckMeta] = &[
         short: "Flags delegate-call patterns that transfer execution control",
         rule: "Delegate-style call pattern can transfer control unexpectedly",
         long: Some("Reports storage-derived cross-contract callees that can redirect execution if storage is poisoned."),
+        suggestion: Some("Use a static, allow-listed callee address rather than one read from storage."),
+        cwe: Some("CWE-470"),
     },
     CheckMeta {
         name: "integer-division-truncation",
@@ -834,6 +1008,8 @@ const CHECK_METADATA: &[CheckMeta] = &[
         short: "Flags integer division that silently truncates",
         rule: "Integer division silently truncates the remainder",
         long: Some("Reports integer division where truncation may silently change financial or accounting results."),
+        suggestion: Some("Round explicitly or document that truncation is intended."),
+        cwe: Some("CWE-682"),
     },
     CheckMeta {
         name: "missing-event-emission",
@@ -841,6 +1017,8 @@ const CHECK_METADATA: &[CheckMeta] = &[
         short: "Flags state-mutating functions with no event emission",
         rule: "State-mutating function emits no events",
         long: Some("Reports state-mutating functions that do not publish events for off-chain indexers."),
+        suggestion: Some("Publish an event with env.events().publish(...) after mutating state."),
+        cwe: Some("CWE-778"),
     },
     CheckMeta {
         name: "symbol-key-collision",
@@ -848,6 +1026,8 @@ const CHECK_METADATA: &[CheckMeta] = &[
         short: "Flags storage keys that share the same Symbol value",
         rule: "Multiple storage keys share the same Symbol value",
         long: Some("Reports duplicate symbol_short! keys in the same impl block."),
+        suggestion: Some("Give each storage key a distinct Symbol value."),
+        cwe: Some("CWE-694"),
     },
     CheckMeta {
         name: "self-transfer",
@@ -855,6 +1035,8 @@ const CHECK_METADATA: &[CheckMeta] = &[
         short: "Flags token transfers where sender may equal receiver",
         rule: "Token transfer destination may equal the sender",
         long: Some("Reports transfer-like functions that do not guard against sender and recipient being equal."),
+        suggestion: Some("Reject or short-circuit transfers where from == to."),
+        cwe: Some("CWE-20"),
     },
     CheckMeta {
         name: "missing-zero-address-check",
@@ -862,6 +1044,8 @@ const CHECK_METADATA: &[CheckMeta] = &[
         short: "Flags Address parameters not checked for the zero address",
         rule: "Address argument not validated against the zero address",
         long: Some("Reports Address parameters stored or used without checking for default or zero-address values."),
+        suggestion: Some("Validate the Address parameter is not the zero/default address before use."),
+        cwe: Some("CWE-20"),
     },
     CheckMeta {
         name: "mutable-global-state",
@@ -869,6 +1053,8 @@ const CHECK_METADATA: &[CheckMeta] = &[
         short: "Flags mutable global state in contract code",
         rule: "Mutable global state is unsafe and not persisted on-chain",
         long: Some("Reports static mut items, which are unsafe and not valid persistent contract state."),
+        suggestion: Some("Store state in contract storage instead of static mut globals."),
+        cwe: Some("CWE-1108"),
     },
     CheckMeta {
         name: "re-initialization-risk",
@@ -876,6 +1062,8 @@ const CHECK_METADATA: &[CheckMeta] = &[
         short: "Flags initializer-like functions without re-init guards",
         rule: "Initializer-like function can overwrite critical state",
         long: Some("Reports initializer-like methods that write state without checking whether initialization already happened."),
+        suggestion: Some("Guard initialization with a has() check or an initialized flag."),
+        cwe: Some("CWE-665"),
     },
     CheckMeta {
         name: "unchecked-invoke-return",
@@ -883,6 +1071,8 @@ const CHECK_METADATA: &[CheckMeta] = &[
         short: "Flags discarded cross-contract call return values",
         rule: "Cross-contract invocation result is discarded",
         long: Some("Reports bare invoke_contract statements whose return values are discarded."),
+        suggestion: Some("Bind and validate the return value of the cross-contract call."),
+        cwe: Some("CWE-252"),
     },
     CheckMeta {
         name: "missing-balance-check",
@@ -890,6 +1080,8 @@ const CHECK_METADATA: &[CheckMeta] = &[
         short: "Flags token transfers without balance or authorization checks",
         rule: "Token transfer occurs without a balance or authorization check",
         long: Some("Reports token transfer calls that lack a preceding balance or authorization check."),
+        suggestion: Some("Check the sender's balance and authorization before transferring."),
+        cwe: Some("CWE-862"),
     },
     CheckMeta {
         name: "unbounded-vec-growth",
@@ -897,6 +1089,8 @@ const CHECK_METADATA: &[CheckMeta] = &[
         short: "Flags storage-backed Vec growth without a length cap",
         rule: "Storage-backed Vec can grow without a bound",
         long: Some("Reports storage-backed Vec values pushed and written back without an apparent length cap."),
+        suggestion: Some("Enforce a maximum length before pushing to the Vec."),
+        cwe: Some("CWE-770"),
     },
     CheckMeta {
         name: "unsafe-randomness",
@@ -904,6 +1098,8 @@ const CHECK_METADATA: &[CheckMeta] = &[
         short: "Flags ledger timestamp or sequence as randomness",
         rule: "Ledger data is used as a randomness source",
         long: Some("Reports ledger timestamp or sequence usage as a randomness source."),
+        suggestion: Some("Use a verifiable randomness source instead of ledger timestamp or sequence."),
+        cwe: Some("CWE-330"),
     },
     CheckMeta {
         name: "unchecked-divisor",
@@ -911,6 +1107,8 @@ const CHECK_METADATA: &[CheckMeta] = &[
         short: "Flags division by runtime values without zero guards",
         rule: "Division uses a runtime divisor without a zero guard",
         long: Some("Reports division by runtime values without an apparent non-zero guard."),
+        suggestion: Some("Check the divisor is non-zero before dividing."),
+        cwe: Some("CWE-369"),
     },
     CheckMeta {
         name: "reentrancy-risk",
@@ -918,6 +1116,8 @@ const CHECK_METADATA: &[CheckMeta] = &[
         short: "Flags storage writes followed by cross-contract calls",
         rule: "Storage write followed by cross-contract invocation risks reentrancy",
         long: Some("Reports contract methods that write to storage and then perform a cross-contract invocation, leaving state observable to a reentrant callee."),
+        suggestion: Some("Perform cross-contract calls before writing state, or add a reentrancy guard."),
+        cwe: Some("CWE-841"),
     },
     CheckMeta {
         name: "panic-in-contract",

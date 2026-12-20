@@ -76,6 +76,10 @@ use std::collections::BTreeMap;
 use std::collections::HashSet;
 use syn::File;
 
+// Re-exported so downstream crates can build option tables without depending on
+// `serde_json` directly.
+pub use serde_json;
+
 /// Severity of a finding.
 ///
 /// The `PartialOrd`/`Ord` implementation orders variants High → Medium → Low so
@@ -270,8 +274,14 @@ mod registry_tests {
             .iter()
             .map(|check| check.name().to_string())
             .collect();
+        let optioned_names: Vec<_> = super::try_default_checks_with_config(&[], &[], &super::CheckOptions::new())
+            .expect("empty options should be valid")
+            .iter()
+            .map(|check| check.name().to_string())
+            .collect();
 
         assert_eq!(default_names, configured_names);
+        assert_eq!(default_names, optioned_names);
     }
 
     #[test]
@@ -286,11 +296,178 @@ mod registry_tests {
             assert_eq!(names.len(), unique.len(), "duplicate check name found in {names:?}");
         }
     }
+
+    #[test]
+    fn try_default_checks_with_config_accepts_known_options() {
+        use super::{try_default_checks_with_config, CheckOptions};
+        use serde_json::json;
+
+        let mut options = CheckOptions::new();
+        options.insert("large-loop".to_string(), json!({ "max_iterations": 64 }));
+        options.insert("missing-input-length-bound".to_string(), json!({ "min_length_bound": 8 }));
+
+        let checks = try_default_checks_with_config(&[], &[], &options)
+            .expect("known options should be accepted");
+        assert!(checks.iter().any(|c| c.name() == "large-loop"));
+    }
+
+    #[test]
+    fn try_default_checks_with_config_rejects_unknown_option_naming_check() {
+        use super::{try_default_checks_with_config, CheckConfigError, CheckOptions};
+        use serde_json::json;
+
+        let mut options = CheckOptions::new();
+        options.insert("large-loop".to_string(), json!({ "bogus": 1 }));
+
+        let err = try_default_checks_with_config(&[], &[], &options)
+            .expect_err("unknown option should be rejected");
+        match err {
+            CheckConfigError::UnknownOption { check, option, .. } => {
+                assert_eq!(check, "large-loop");
+                assert_eq!(option, "bogus");
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+    }
+
+    #[test]
+    fn try_default_checks_with_config_rejects_options_for_optionless_check() {
+        use super::{try_default_checks_with_config, CheckConfigError, CheckOptions};
+        use serde_json::json;
+
+        let mut options = CheckOptions::new();
+        options.insert("missing-require-auth".to_string(), json!({ "anything": true }));
+
+        let err = try_default_checks_with_config(&[], &[], &options)
+            .expect_err("optionless check should reject options");
+        match err {
+            CheckConfigError::UnknownOption { check, .. } => assert_eq!(check, "missing-require-auth"),
+            other => panic!("unexpected error: {other}"),
+        }
+    }
+
+    #[test]
+    fn try_default_checks_with_config_rejects_unknown_check() {
+        use super::{try_default_checks_with_config, CheckConfigError, CheckOptions};
+        use serde_json::json;
+
+        let mut options = CheckOptions::new();
+        options.insert("no-such-check".to_string(), json!({}));
+
+        let err = try_default_checks_with_config(&[], &[], &options)
+            .expect_err("unknown check should be rejected");
+        assert!(matches!(err, CheckConfigError::UnknownCheck { .. }));
+    }
+}
+
+/// Per-check behavioural options, keyed by check name.
+///
+/// Each entry maps a check name (e.g. `"large-loop"`) to a JSON object of
+/// check-specific option keys (e.g. `{"max_iterations": 64}`). Checks that do
+/// not declare any options reject any keys supplied for them.
+pub type CheckOptions = BTreeMap<String, serde_json::Value>;
+
+/// Error returned when per-check options cannot be applied.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CheckConfigError {
+    /// An option key was supplied for a check that does not recognise it.
+    UnknownOption {
+        check: String,
+        option: String,
+        allowed: Vec<String>,
+    },
+    /// The value supplied for a known option had the wrong type or shape.
+    InvalidOptionValue {
+        check: String,
+        option: String,
+        message: String,
+    },
+    /// Options were supplied for a check name that does not exist.
+    UnknownCheck { check: String },
+}
+
+impl std::fmt::Display for CheckConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CheckConfigError::UnknownOption { check, option, allowed } => {
+                if allowed.is_empty() {
+                    write!(f, "check '{check}' does not accept any options (got '{option}')")
+                } else {
+                    write!(
+                        f,
+                        "unknown option '{option}' for check '{check}' (allowed: {})",
+                        allowed.join(", ")
+                    )
+                }
+            }
+            CheckConfigError::InvalidOptionValue { check, option, message } => {
+                write!(f, "invalid value for option '{option}' of check '{check}': {message}")
+            }
+            CheckConfigError::UnknownCheck { check } => {
+                write!(f, "unknown check '{check}' in check options")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CheckConfigError {}
+
+/// Extract the option object for `check_name`, validating that every key is in `allowed`.
+///
+/// Returns `Ok(None)` when no options were supplied for the check. Returns an error
+/// naming the check when the entry is not an object or contains an unknown key.
+fn options_for_check<'a>(
+    options: &'a CheckOptions,
+    check_name: &str,
+    allowed: &[&str],
+) -> Result<Option<&'a serde_json::Map<String, serde_json::Value>>, CheckConfigError> {
+    let Some(value) = options.get(check_name) else {
+        return Ok(None);
+    };
+    let Some(map) = value.as_object() else {
+        return Err(CheckConfigError::InvalidOptionValue {
+            check: check_name.to_string(),
+            option: "<table>".to_string(),
+            message: "expected a table of options".to_string(),
+        });
+    };
+    for key in map.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(CheckConfigError::UnknownOption {
+                check: check_name.to_string(),
+                option: key.clone(),
+                allowed: allowed.iter().map(|s| s.to_string()).collect(),
+            });
+        }
+    }
+    Ok(Some(map))
+}
+
+fn option_usize(
+    map: &serde_json::Map<String, serde_json::Value>,
+    check: &str,
+    key: &str,
+) -> Result<Option<usize>, CheckConfigError> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .map(Some)
+            .ok_or_else(|| CheckConfigError::InvalidOptionValue {
+                check: check.to_string(),
+                option: key.to_string(),
+                message: "expected a non-negative integer".to_string(),
+            }),
+    }
 }
 
 /// Like [`default_checks`] but applies config-file settings:
 /// - `disabled`: check names to omit
 /// - `extra_sensitive_names`: extra names added to `UnprotectedAdminCheck`
+///
+/// Per-check options are not applied here; use [`try_default_checks_with_config`]
+/// when option tables are present.
 pub fn default_checks_with_config(
     disabled: &[String],
     extra_sensitive_names: &[String],
@@ -306,6 +483,64 @@ pub fn default_checks_with_config(
     checks.retain(|c| !disabled.contains(&c.name().to_string()));
     ensure_unique_check_names(&checks);
     checks
+}
+
+/// Like [`default_checks_with_config`], but also applies per-check option tables.
+///
+/// Returns an error naming the offending check when an option key is unknown or a
+/// value has the wrong type. Checks without declared options reject any keys.
+pub fn try_default_checks_with_config(
+    disabled: &[String],
+    extra_sensitive_names: &[String],
+    options: &CheckOptions,
+) -> Result<Vec<Box<dyn Check + Send + Sync>>, CheckConfigError> {
+    let mut checks = default_checks_with_config(disabled, extra_sensitive_names);
+
+    // Validate that every supplied check name exists in the registry.
+    let known: HashSet<String> = checks.iter().map(|c| c.name().to_string()).collect();
+    for name in options.keys() {
+        if !known.contains(name) {
+            return Err(CheckConfigError::UnknownCheck { check: name.clone() });
+        }
+    }
+
+    // `large-loop`: `max_iterations`
+    let large_loop_name = LargeLoopCheck.name();
+    let large_loop_opts = options_for_check(options, large_loop_name, &["max_iterations"])?;
+    let max_iterations = match large_loop_opts {
+        Some(map) => option_usize(map, large_loop_name, "max_iterations")?,
+        None => None,
+    };
+
+    // `missing-input-length-bound`: `min_length_bound`
+    let input_len_name = MissingInputLengthBoundCheck.name();
+    let input_len_opts = options_for_check(options, input_len_name, &["min_length_bound"])?;
+    let min_length_bound = match input_len_opts {
+        Some(map) => option_usize(map, input_len_name, "min_length_bound")?,
+        None => None,
+    };
+
+    // Any remaining check with an option table has no declared options: reject all keys.
+    for name in options.keys() {
+        if name != large_loop_name && name != input_len_name {
+            options_for_check(options, name, &[])?;
+        }
+    }
+
+    for check in checks.iter_mut() {
+        if check.name() == large_loop_name {
+            if let Some(max) = max_iterations {
+                *check = Box::new(LargeLoopCheck::with_max_iterations(max));
+            }
+        } else if check.name() == input_len_name {
+            if let Some(min) = min_length_bound {
+                *check = Box::new(MissingInputLengthBoundCheck::with_min_length_bound(min));
+            }
+        }
+    }
+
+    ensure_unique_check_names(&checks);
+    Ok(checks)
 }
 
 // Not `mod tests`: this file already has one `#[cfg(test)] mod tests` block

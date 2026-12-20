@@ -4,6 +4,28 @@ This document describes what each Soroban Guard Core check looks for and why it 
 
 ---
 
+## Per-check options
+
+Some checks accept behavioural options that tune their policy thresholds. Options are configured in the project configuration file under a table named after the check:
+
+```toml
+[checks.large-loop]
+max_iterations = 64
+
+[checks.missing-input-length-bound]
+max_length = 1024
+```
+
+Rules:
+
+- The table name is `checks.<check-name>`, where `<check-name>` is the check's identifier as listed in this document (e.g. `large-loop`, `missing-input-length-bound`).
+- Keys are check-specific and documented in each check's **Options** section below. Checks without an **Options** section accept no keys.
+- Unknown option keys are a configuration error: the error message names the check and the offending key (e.g. `unknown option 'max_iter' for check 'large-loop'`).
+- Options only change check behaviour; enabling/disabling a check and severity overrides are separate settings.
+- Run `soroban-guard check-config` to validate the configuration, including all `[checks.<check-name>]` tables, before running a scan.
+
+---
+
 ## `missing-require-auth` (High)
 
 **Status:** Phase 1
@@ -626,6 +648,17 @@ impl Contract {
 }
 ```
 
+**Options**
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `max_length` | integer | `1024` | Maximum accepted input length. When set, a length check must compare against this bound (e.g. `data.len() > 1024`) to clear the finding; a bare `.len()`/`.is_empty()` call is no longer sufficient. |
+
+```toml
+[checks.missing-input-length-bound]
+max_length = 4096
+```
+
 **Limitations and known false positives**
 
 - The check is syntactic: any `.len()` or `.is_empty()` call on the parameter clears the finding, even if it does not enforce a useful maximum or minimum.
@@ -645,6 +678,17 @@ Inside `#[contractimpl]` public methods: `loop { … }`, `while <cond> { … }`,
 **Why it matters**
 
 Soroban contracts run under a fixed compute-budget cap. An unbounded loop can exhaust the budget in a single invocation, causing the transaction to abort. In adversarial scenarios a caller can craft inputs that trigger worst-case iteration counts, turning the contract into a denial-of-service vector against itself.
+
+**Options**
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `max_iterations` | integer | `0` (unset) | Maximum acceptable iteration count for a loop. When set, loops with a statically known bound at or below this value (e.g. `while i < 64`, `for i in 0..64`) are not flagged; unbounded `loop`/`while` constructs are still flagged. |
+
+```toml
+[checks.large-loop]
+max_iterations = 64
+```
 
 **Limitations**
 
