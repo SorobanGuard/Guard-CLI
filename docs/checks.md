@@ -804,3 +804,59 @@ Passing a zero or negative token amount to a transfer or mint call can result in
 - Validation performed inside a helper function called by the flagged method is not visible to this check.
 
 **Fixture:** tests in `crates/checks/src/unchecked_token_amount.rs`
+
+---
+
+## `custom-account-check-auth-unverified` (High)
+
+**What it detects**
+
+An `impl CustomAccountInterface for X` block whose `__check_auth` function never verifies the signature payload. The check reports when:
+
+1. The `__check_auth` body contains no call to a signature verification primitive (`ed25519_verify`, `secp256k1_recover`, `secp256r1_verify`, …) that receives the `signature_payload` argument, and no call to a helper function that does (resolved through per-file function summaries), **or**
+2. The `signature_payload` parameter is never referenced anywhere in the body.
+
+The generic `missing-require-auth` family is **not** applied to `__check_auth`: it is invoked by the host during authorization, not by users, so `require_auth` is neither expected nor meaningful there.
+
+**Why it matters**
+
+`__check_auth` is the single gate that decides whether a custom account authorises a transaction. An implementation that returns `Ok(())` without verifying the signature — or that verifies a signature over something other than the supplied payload — accepts *every* signature, so anyone can act on behalf of the account and drain its assets.
+
+**Example**
+
+```rust
+#[contractimpl]
+impl CustomAccountInterface for Account {
+	// Finding: accepts every signature.
+	fn __check_auth(
+		env: Env,
+		signature_payload: Hash<32>,
+		signature: BytesN<64>,
+		auth_contexts: Vec<Context>,
+	) -> Result<(), Error> {
+		Ok(())
+	}
+}
+
+#[contractimpl]
+impl CustomAccountInterface for SafeAccount {
+	fn __check_auth(
+		env: Env,
+		signature_payload: Hash<32>,
+		signature: BytesN<64>,
+		auth_contexts: Vec<Context>,
+	) -> Result<(), Error> {
+		let key: BytesN<32> = env.storage().instance().get(&symbol_short!("key")).unwrap();
+		env.crypto().ed25519_verify(&key, &signature_payload.into(), &signature);
+		Ok(())
+	}
+}
+```
+
+**Limitations**
+
+- Helper delegation is resolved only within the same file; verification performed in another module or crate is not seen.
+- The check is syntactic: it looks for the payload argument being passed to a known verification primitive (directly or through a summarised helper), not for whether the verification result is actually honoured.
+- Only `impl CustomAccountInterface for …` blocks are inspected; other trait implementations named `__check_auth` are ignored.
+
+**Fixture:** `test-contracts/custom-account-auth-vulnerable/`, `test-contracts/custom-account-auth-safe/`

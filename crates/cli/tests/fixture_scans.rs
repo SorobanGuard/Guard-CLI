@@ -278,3 +278,8 @@ fn input_length_fixtures() {
 fn large_loop_fixtures() {
     assert_fixture_pair("large-loop", "large-loop");
 }
+
+#[test]
+fn custom_account_auth_fixtures() {
+    assert_fixture_pair("custom-account-auth", "custom-account-check-auth-unverified");
+}
