@@ -45,6 +45,12 @@ const FIXTURES: &[(&str, &str)] = &[
     ("reentrancy-risk", "reentrancy"),
     ("missing-event-for-admin-change", "admin-event"),
     ("missing-input-length-bound", "input-length"),
+    ("unused-contracterror-variant", "unused-contracterror-variant"),
+    ("share-price-manipulation", "share-price-manipulation"),
+    (
+        "oracle-price-without-staleness-check",
+        "oracle-price-without-staleness-check",
+    ),
 ];
 
 /// Checks allowed to have no `// Triggers` comment in examples/all-findings,

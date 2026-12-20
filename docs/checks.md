@@ -804,3 +804,63 @@ Passing a zero or negative token amount to a transfer or mint call can result in
 - Validation performed inside a helper function called by the flagged method is not visible to this check.
 
 **Fixture:** tests in `crates/checks/src/unchecked_token_amount.rs`
+
+---
+
+## `unused-contracterror-variant` (Low)
+
+**What it detects**
+
+Variants of every `#[contracterror]` enum in the crate that are never used anywhere in the crate — no `Error::Variant` path in an expression (`Err(..)`, `panic_with_error!`, `return`, `?` conversion, etc.). Enums marked `#[allow(dead_code)]` or `#[doc(hidden)]` are skipped.
+
+**Why it matters**
+
+Dead error variants usually mean a validation was planned but never written (the variant exists for `Error::NotAuthorized` but no function ever returns it). They also bloat the contract spec and mislead integrators who handle error codes that can never occur.
+
+**Limitations**
+
+- Purely name-based: a variant referenced only through a type alias, re-export, or macro expansion may be reported as unused.
+- Only `Error::Variant`-style paths are counted as uses; constructing the variant via a `use` import or a fully-qualified path with a different enum name is not tracked.
+- Enums annotated with `#[allow(dead_code)]` or `#[doc(hidden)]` are skipped entirely.
+
+**Fixture:** `test-contracts/unused-contracterror-variant-vulnerable/`, `test-contracts/unused-contracterror-variant-safe/`
+
+---
+
+## `share-price-manipulation` (Medium)
+
+**What it detects**
+
+In a function that (a) writes a `shares` / `supply` / `total` key, (b) computes `x * a / b` where `b` is read from storage or a token `balance()`, and (c) has no `if b == 0` branch and no minimum-liquidity / dead-shares constant, the check reports the share computation. Findings are emitted with `confidence = low`.
+
+**Why it matters**
+
+ERC-4626-style vaults compute `shares = amount * total_shares / total_assets`. When `total_shares` is 0 the formula degenerates (division by zero or a 1:1 rate), and an attacker who deposits 1 unit and then donates tokens directly to the contract can round later depositors' shares down to zero. The same pattern is common in Soroban AMMs and lending pools. Mint a permanent minimum amount of shares on first deposit, use virtual offsets, and round in the pool's favour.
+
+**Limitations**
+
+- Heuristic and low-confidence: the check does not model the vault's full accounting, so legitimate designs with an equivalent guard expressed differently may still be flagged.
+- Only recognizes a direct `if b == 0` branch or a minimum-liquidity / dead-shares constant as a first-depositor guard; guards in helper functions are not visible.
+- Complements `divide-before-multiply` and `unchecked-divisor`; the same expression may be reported by more than one check.
+
+**Fixture:** `test-contracts/share-price-manipulation-vulnerable/`, `test-contracts/share-price-manipulation-safe/`
+
+---
+
+## `oracle-price-without-staleness-check` (Medium)
+
+**What it detects**
+
+In a function that consumes a value returned by a cross-contract call whose callee, method, or binding name contains `price`, `oracle`, `rate`, or `lastprice` (e.g. `invoke_contract(&oracle, &symbol_short!("price"), ..)` or an `OracleClient::lastprice()`), the check reports the function when the result's `timestamp` field (or a `ledger().timestamp()` comparison) is never read in that function.
+
+**Why it matters**
+
+Lending, liquidation and swap logic that uses a cross-contract price without comparing the returned timestamp against `env.ledger().timestamp()` can act on arbitrarily old data. Soroban oracle interfaces (e.g. SEP-40 style) return `{ price, timestamp }`; ignoring the timestamp removes the staleness protection.
+
+**Limitations**
+
+- Re-uses the taint propagation of `unsafe-cross-contract-input`; multi-step transformations that drop the taint are not tracked.
+- Staleness validation performed inside a helper function called by the flagged method is not visible to this check.
+- Distinct from the check that treats timestamps as access control; this one is about price freshness.
+
+**Fixture:** `test-contracts/oracle-price-without-staleness-check-vulnerable/`, `test-contracts/oracle-price-without-staleness-check-safe/`

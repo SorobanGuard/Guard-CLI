@@ -278,3 +278,21 @@ fn input_length_fixtures() {
 fn large_loop_fixtures() {
     assert_fixture_pair("large-loop", "large-loop");
 }
+
+#[test]
+fn unused_contracterror_variant_fixtures() {
+    assert_fixture_pair("unused-contracterror-variant", "unused-contracterror-variant");
+}
+
+#[test]
+fn share_price_manipulation_fixtures() {
+    assert_fixture_pair("share-price-manipulation", "share-price-manipulation");
+}
+
+#[test]
+fn oracle_price_without_staleness_fixtures() {
+    assert_fixture_pair(
+        "oracle-price-without-staleness-check",
+        "oracle-price-without-staleness-check",
+    );
+}
