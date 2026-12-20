@@ -5,6 +5,7 @@ pub mod annotations;
 pub mod auth;
 pub mod auth_order;
 pub mod balance;
+pub mod custom_account_auth;
 pub mod delegate;
 pub mod division;
 pub mod events;
@@ -41,6 +42,7 @@ pub use annotations::MissingContractAnnotationCheck;
 pub use auth::MissingRequireAuthCheck;
 pub use auth_order::AuthAfterStorageWriteCheck;
 pub use balance::MissingBalanceCheck;
+pub use custom_account_auth::CustomAccountAuthCheck;
 pub use delegate::DelegateCallRiskCheck;
 pub use division::IntegerDivisionTruncationCheck;
 pub use events::MissingEventEmissionCheck;
@@ -230,6 +232,7 @@ fn all_checks_base() -> Vec<Box<dyn Check + Send + Sync>> {
         Box::new(ReentrancyRiskCheck),
         Box::new(MissingEventForAdminChangeCheck),
         Box::new(MissingInputLengthBoundCheck),
+        Box::new(CustomAccountAuthCheck),
     ]
 }
 
@@ -326,6 +329,7 @@ mod finding_tests {
         include_str!("../../../test-contracts/balance-vulnerable/src/lib.rs"),
         include_str!("../../../test-contracts/contract-annotation-vulnerable/src/lib.rs"),
         include_str!("../../../test-contracts/contract-deployment-vulnerable/src/lib.rs"),
+        include_str!("../../../test-contracts/custom-account-auth-vulnerable/src/lib.rs"),
         include_str!("../../../test-contracts/delegate-vulnerable/src/lib.rs"),
         include_str!("../../../test-contracts/division-vulnerable/src/lib.rs"),
         include_str!("../../../test-contracts/event-vulnerable/src/lib.rs"),

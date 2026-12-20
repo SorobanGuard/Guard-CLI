@@ -84,6 +84,196 @@ pub fn contractimpl_functions_with_type_excluding_test(
     out
 }
 
+/// Is this `impl` block an implementation of `CustomAccountInterface` (e.g.
+/// `impl CustomAccountInterface for MyAccount`)? Matches on the trait path's last segment so
+/// both the bare and fully-qualified (`soroban_sdk::auth::CustomAccountInterface`) forms work.
+pub(crate) fn is_custom_account_impl(item_impl: &ItemImpl) -> bool {
+    item_impl
+        .trait_
+        .as_ref()
+        .is_some_and(|(_, path, _)| path.segments.last().is_some_and(|s| s.ident == "CustomAccountInterface"))
+}
+
+/// Every `impl CustomAccountInterface for X` block in `file`, paired with the name of the
+/// implementing type, skipping anything inside a `#[cfg(test)]` module or a module named
+/// `tests`.
+pub(crate) fn custom_account_impls_excluding_test(file: &syn::File) -> Vec<(String, &ItemImpl)> {
+    let mut out = Vec::new();
+    collect_custom_account_impls(&file.items, false, &mut out);
+    out
+}
+
+fn collect_custom_account_impls<'a>(
+    items: &'a [Item],
+    in_test_mod: bool,
+    out: &mut Vec<(String, &'a ItemImpl)>,
+) {
+    for item in items {
+        match item {
+            Item::Mod(m) => {
+                let is_test = in_test_mod
+                    || is_cfg_test(&m.attrs)
+                    || m.ident == "tests"
+                    || m.ident == "test";
+                if let Some((_, nested)) = &m.content {
+                    collect_custom_account_impls(nested, is_test, out);
+                }
+            }
+            Item::Impl(item_impl) if !in_test_mod && is_custom_account_impl(item_impl) => {
+                out.push((impl_type_name(item_impl), item_impl));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The signature verification primitives a `__check_auth` implementation is expected to call.
+pub(crate) const SIGNATURE_VERIFY_METHODS: &[&str] =
+    &["ed25519_verify", "secp256k1_recover", "secp256r1_verify"];
+
+/// Does `expr` contain a call to one of [`SIGNATURE_VERIFY_METHODS`] whose arguments reference
+/// the identifier `payload_name`? Walks the whole expression tree, so the call may be nested
+/// inside blocks, `let` bindings, `match` arms, etc.
+pub(crate) fn contains_signature_verify_call(expr: &Expr, payload_name: &str) -> bool {
+    let mut found = false;
+    walk_expr(expr, &mut |e| {
+        if found {
+            return;
+        }
+        match e {
+            Expr::MethodCall(m) => {
+                let name = m.method.to_string();
+                if SIGNATURE_VERIFY_METHODS.contains(&name.as_str())
+                    && m.args.iter().any(|arg| expr_references_ident(arg, payload_name))
+                {
+                    found = true;
+                }
+            }
+            Expr::Call(c) => {
+                let callee_name = match &*c.func {
+                    Expr::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+                    Expr::Field(f) => match &f.member {
+                        syn::Member::Named(ident) => Some(ident.to_string()),
+                        syn::Member::Unnamed(_) => None,
+                    },
+                    _ => None,
+                };
+                if callee_name
+                    .as_deref()
+                    .is_some_and(|n| SIGNATURE_VERIFY_METHODS.contains(&n))
+                    && c.args.iter().any(|arg| expr_references_ident(arg, payload_name))
+                {
+                    found = true;
+                }
+            }
+            _ => {}
+        }
+    });
+    found
+}
+
+/// Does `expr` mention the identifier `name` anywhere (as a path root or a field/method
+/// receiver)? Used to tell whether a `__check_auth` body actually reads its payload argument.
+pub(crate) fn expr_references_ident(expr: &Expr, name: &str) -> bool {
+    let mut found = false;
+    walk_expr(expr, &mut |e| {
+        if found {
+            return;
+        }
+        if let Expr::Path(p) = e {
+            if p.path.is_ident(name) {
+                found = true;
+            }
+        }
+    });
+    found
+}
+
+/// Depth-first walk over every sub-expression of `expr`, invoking `f` on each node.
+fn walk_expr(expr: &Expr, f: &mut impl FnMut(&Expr)) {
+    f(expr);
+    match expr {
+        Expr::MethodCall(m) => {
+            walk_expr(&m.receiver, f);
+            for arg in &m.args {
+                walk_expr(arg, f);
+            }
+        }
+        Expr::Call(c) => {
+            walk_expr(&c.func, f);
+            for arg in &c.args {
+                walk_expr(arg, f);
+            }
+        }
+        Expr::Field(fld) => walk_expr(&fld.base, f),
+        Expr::Unary(u) => walk_expr(&u.expr, f),
+        Expr::Binary(b) => {
+            walk_expr(&b.left, f);
+            walk_expr(&b.right, f);
+        }
+        Expr::Reference(r) => walk_expr(&r.expr, f),
+        Expr::Paren(p) => walk_expr(&p.expr, f),
+        Expr::Group(g) => walk_expr(&g.expr, f),
+        Expr::Try(t) => walk_expr(&t.expr, f),
+        Expr::Await(a) => walk_expr(&a.base, f),
+        Expr::Cast(c) => walk_expr(&c.expr, f),
+        Expr::Block(b) => {
+            for stmt in &b.block.stmts {
+                match stmt {
+                    syn::Stmt::Expr(e, _) => walk_expr(e, f),
+                    syn::Stmt::Local(local) => {
+                        if let Some(init) = &local.init {
+                            walk_expr(&init.expr, f);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Expr::If(i) => {
+            walk_expr(&i.cond, f);
+            walk_expr(&Expr::Block(syn::ExprBlock {
+                attrs: Vec::new(),
+                label: None,
+                block: (*i.then_branch).clone(),
+            }), f);
+            if let Some((_, else_branch)) = &i.else_branch {
+                walk_expr(else_branch, f);
+            }
+        }
+        Expr::Match(m) => {
+            walk_expr(&m.expr, f);
+            for arm in &m.arms {
+                walk_expr(&arm.body, f);
+            }
+        }
+        Expr::Tuple(t) => {
+            for elem in &t.elems {
+                walk_expr(elem, f);
+            }
+        }
+        Expr::Array(a) => {
+            for elem in &a.elems {
+                walk_expr(elem, f);
+            }
+        }
+        Expr::Struct(s) => {
+            for field in &s.fields {
+                walk_expr(&field.expr, f);
+            }
+        }
+        Expr::Return(r) => {
+            if let Some(e) = &r.expr {
+                walk_expr(e, f);
+            }
+        }
+        Expr::Let(l) => walk_expr(&l.expr, f),
+        Expr::Closure(c) => walk_expr(&c.body, f),
+        _ => {}
+    }
+}
+=======
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,6 +431,60 @@ mod integration {
     fn pat_ident_name_is_none_for_a_non_ident_pattern() -> Result<(), syn::Error> {
         let pat = Pat::parse_single.parse_str("(a, b)")?;
         assert_eq!(pat_ident_name(&pat), None);
+        Ok(())
+    }
+
+    #[test]
+    fn collects_custom_account_impls_excluding_test_modules() -> Result<(), syn::Error> {
+        let file = parse_file(
+            r#"
+impl CustomAccountInterface for MyAccount {
+    fn __check_auth(env: Env, payload: Hash<32>, sig: BytesN<64>, ctx: Vec<Context>) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    impl CustomAccountInterface for TestAccount {
+        fn __check_auth(env: Env, payload: Hash<32>, sig: BytesN<64>, ctx: Vec<Context>) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+}
+"#,
+        )?;
+
+        let impls = custom_account_impls_excluding_test(&file);
+        assert_eq!(impls.len(), 1);
+        assert_eq!(impls[0].0, "MyAccount");
+        Ok(())
+    }
+
+    #[test]
+    fn detects_signature_verify_call_with_payload() -> Result<(), syn::Error> {
+        let expr: Expr = syn::parse_str(
+            "env.crypto().ed25519_verify(&public_key, &payload, &sig)",
+        )?;
+        assert!(contains_signature_verify_call(&expr, "payload"));
+        assert!(!contains_signature_verify_call(&expr, "other_payload"));
+        Ok(())
+    }
+
+    #[test]
+    fn detects_secp256k1_recover_with_payload() -> Result<(), syn::Error> {
+        let expr: Expr = syn::parse_str(
+            "env.crypto().secp256k1_recover(&payload, &sig, &recovery_id)",
+        )?;
+        assert!(contains_signature_verify_call(&expr, "payload"));
+        Ok(())
+    }
+
+    #[test]
+    fn no_verify_call_when_body_ignores_payload() -> Result<(), syn::Error> {
+        let expr: Expr = syn::parse_str("Ok(())")?;
+        assert!(!contains_signature_verify_call(&expr, "payload"));
+        assert!(!expr_references_ident(&expr, "payload"));
         Ok(())
     }
 }

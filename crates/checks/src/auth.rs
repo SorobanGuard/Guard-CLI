@@ -24,6 +24,12 @@ impl Check for MissingRequireAuthCheck {
     fn run(&self, file: &File, _source: &str) -> Vec<Finding> {
         let mut out = Vec::new();
         for method in contractimpl_functions_excluding_test(file) {
+            // `__check_auth` is invoked by the host (custom account interface), not by
+            // users, so the generic auth-gate check does not apply to it. It is covered
+            // by `custom-account-check-auth-unverified`.
+            if method.sig.ident == "__check_auth" {
+                continue;
+            }
             let env_param = env_param_name(&method.sig);
             let address_params = address_param_names(&method.sig);
             let mut scan = FuncBodyScan::new(env_param.as_deref(), address_params);
@@ -243,6 +249,29 @@ impl Contract {
         assert!(
             hits.is_empty(),
             "`user.require_auth()` should satisfy the check when user is an Address"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn skips_check_auth_method() -> Result<(), syn::Error> {
+        let hits = run_on_src(
+            r#"
+use soroban_sdk::{contractimpl, Env, Symbol};
+
+pub struct Contract;
+
+#[contractimpl]
+impl Contract {
+    pub fn __check_auth(env: Env, sig: u64) {
+        env.storage().persistent().set(&Symbol::new(&env, "bal"), &sig);
+    }
+}
+"#,
+        )?;
+        assert!(
+            hits.is_empty(),
+            "`__check_auth` is host-invoked and must not be flagged by missing-require-auth"
         );
         Ok(())
     }
