@@ -9,7 +9,7 @@ use soroban_guard_checks::{default_checks, default_checks_with_config, Finding, 
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc;
 
 #[derive(Parser)]
@@ -32,8 +32,9 @@ enum Commands {
             .multiple(false)
     ))]
     Scan {
-        /// Path to the contract crate or folder containing Rust sources (or use path from soroban-guard.toml)
-        path: Option<PathBuf>,
+        /// Path(s) to the contract crate or folder containing Rust sources (or use path from soroban-guard.toml)
+        #[arg(value_name = "PATH")]
+        path: Vec<PathBuf>,
         /// Print findings as JSON (`{ "summary": {...}, "findings": [...] }`)
         #[arg(long)]
         json: bool,
@@ -46,6 +47,9 @@ enum Commands {
         /// Write output to a file instead of stdout (applies to --json, --sarif, and --markdown)
         #[arg(long, requires = "output_format")]
         output: Option<PathBuf>,
+        /// Write an additional report: FORMAT=FILE where FORMAT is json|sarif|markdown|pretty and FILE is `-` for stdout (may be repeated)
+        #[arg(long, value_name = "FORMAT=FILE")]
+        report: Vec<String>,
         /// Suppress all output unless a finding meets the --fail-on threshold
         #[arg(long)]
         quiet: bool,
@@ -106,19 +110,222 @@ enum Commands {
     Version,
 }
 
-/// Parameters passed to the core scan-and-print routine.
-struct ScanOptions {
-    path: PathBuf,
+/// A single output destination requested via `--report` (or the legacy
+/// `--json` / `--sarif` / `--markdown` / `--output` flags).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ReportFormat {
+    Json,
+    Sarif,
+    Markdown,
+    Pretty,
+}
+
+impl ReportFormat {
+    fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "json" => Some(Self::Json),
+            "sarif" => Some(Self::Sarif),
+            "markdown" | "md" => Some(Self::Markdown),
+            "pretty" => Some(Self::Pretty),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReportSpec {
+    format: ReportFormat,
+    /// `None` means stdout (`-`).
+    file: Option<PathBuf>,
+}
+
+/// Parse a `--report FORMAT=FILE` argument.
+fn parse_report_spec(raw: &str) -> Result<ReportSpec, String> {
+    let Some((format_str, file_str)) = raw.split_once('=') else {
+        return Err(format!(
+            "invalid --report value `{raw}`. Expected FORMAT=FILE (e.g. sarif=results.sarif)"
+        ));
+    };
+    let format = ReportFormat::parse(format_str.trim()).ok_or_else(|| {
+        format!(
+            "unknown --report format `{}`. Expected one of: json, sarif, markdown, pretty",
+            format_str.trim()
+        )
+    })?;
+    let file_str = file_str.trim();
+    if file_str.is_empty() {
+        return Err(format!(
+            "invalid --report value `{raw}`: missing output file (use `-` for stdout)"
+        ));
+    }
+    let file = if file_str == "-" {
+        None
+    } else {
+        Some(PathBuf::from(file_str))
+    };
+    Ok(ReportSpec { format, file })
+}
+
+/// Build the full list of report destinations from the legacy flags and any
+/// `--report` arguments. Legacy flags are sugar for a single `--report`.
+fn collect_report_specs(
     json: bool,
     sarif: bool,
     markdown: bool,
-    output: Option<PathBuf>,
+    output: Option<&Path>,
+    reports: &[String],
+) -> Result<Vec<ReportSpec>, String> {
+    let mut specs: Vec<ReportSpec> = Vec::new();
+    if json {
+        specs.push(ReportSpec {
+            format: ReportFormat::Json,
+            file: output.map(Path::to_path_buf),
+        });
+    } else if sarif {
+        specs.push(ReportSpec {
+            format: ReportFormat::Sarif,
+            file: output.map(Path::to_path_buf),
+        });
+    } else if markdown {
+        specs.push(ReportSpec {
+            format: ReportFormat::Markdown,
+            file: output.map(Path::to_path_buf),
+        });
+    }
+    for raw in reports {
+        specs.push(parse_report_spec(raw)?);
+    }
+    let stdout_count = specs.iter().filter(|s| s.file.is_none()).count();
+    if stdout_count > 1 {
+        return Err(
+            "at most one report may write to stdout (`-`); give the others a file path".to_string(),
+        );
+    }
+    Ok(specs)
+}
+
+/// Verify that every file destination can be created/written before scanning
+/// starts, so a bad path fails fast with the path in the error message.
+fn validate_report_paths(specs: &[ReportSpec]) -> Result<(), String> {
+    for spec in specs {
+        let Some(path) = &spec.file else {
+            continue;
+        };
+        if path.is_dir() {
+            return Err(format!(
+                "cannot write report to `{}`: path is a directory",
+                path.display()
+            ));
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                return Err(format!(
+                    "cannot write report to `{}`: parent directory `{}` does not exist",
+                    path.display(),
+                    parent.display()
+                ));
+            }
+        }
+        match fs::OpenOptions::new().create(true).append(true).open(path) {
+            Ok(_) => {}
+            Err(e) => {
+                return Err(format!(
+                    "cannot write report to `{}`: {}",
+                    path.display(),
+                    e
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parameters passed to the core scan-and-print routine.
+struct ScanOptions {
+    paths: Vec<PathBuf>,
+    reports: Vec<ReportSpec>,
     quiet: bool,
     verbose: bool,
     fail_threshold: Severity,
     exclude: Vec<String>,
     includes: Vec<String>,
     max_findings: usize,
+}
+
+/// Compute the common ancestor directory of a set of paths (used to label
+/// findings when several paths are scanned at once).
+fn common_ancestor(paths: &[PathBuf]) -> Option<PathBuf> {
+    let mut iter = paths.iter();
+    let first = iter.next()?;
+    let mut common: Vec<Component> = first.components().collect();
+    for path in iter {
+        let comps: Vec<Component> = path.components().collect();
+        let shared = common
+            .iter()
+            .zip(comps.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        common.truncate(shared);
+    }
+    if common.is_empty() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for c in common {
+        out.push(c.as_os_str());
+    }
+    Some(out)
+}
+
+/// Rewrite a finding's `file_path` so it is relative to `base` when possible.
+fn relativize_finding(finding: &mut Finding, base: &Path) {
+    let path = Path::new(&finding.file_path);
+    if let Ok(rel) = path.strip_prefix(base) {
+        finding.file_path = rel.to_string_lossy().replace('\\', "/");
+    }
+}
+
+/// Deduplicate findings by `(file_path, line, check_name)` while preserving order.
+fn dedupe_findings(findings: Vec<Finding>) -> Vec<Finding> {
+    let mut seen: HashSet<(String, usize, String)> = HashSet::new();
+    let mut out = Vec::with_capacity(findings.len());
+    for f in findings {
+        let key = (f.file_path.clone(), f.line, f.check_name.clone());
+        if seen.insert(key) {
+            out.push(f);
+        }
+    }
+    out
+}
+
+/// Render the payload for a structured report format.
+fn render_report(
+    format: &ReportFormat,
+    findings: &[Finding],
+    files_scanned: usize,
+    files_skipped: usize,
+    root_label: &str,
+    max_findings: usize,
+) -> Result<String, String> {
+    match format {
+        ReportFormat::Json => json_payload(findings, files_scanned, files_skipped)
+            .map_err(|e| e.to_string()),
+        ReportFormat::Sarif => {
+            serde_json::to_string_pretty(&build_sarif(findings, files_skipped))
+                .map_err(|e| e.to_string())
+        }
+        ReportFormat::Markdown => Ok(render_markdown(findings)),
+        ReportFormat::Pretty => {
+            let (display, truncated) = truncate(findings, max_findings);
+            Ok(render_pretty(
+                findings,
+                display,
+                files_scanned,
+                root_label.to_string(),
+                truncated,
+            ))
+        }
+    }
 }
 
 /// Whether scan results should be printed. `--quiet` suppresses output only while the
@@ -128,114 +335,155 @@ fn should_print_results(quiet: bool, should_fail: bool) -> bool {
     !quiet || should_fail
 }
 
-/// Run a single scan and print its results.
-/// Returns the exit code that would normally be passed to `std::process::exit`
+/// Run a scan over every configured path, merge/dedupe findings, emit all
+/// requested reports, and return a single exit code
 /// (0 = pass, 1 = findings above threshold, 2 = I/O error).
 fn run_scan(
     opts: &ScanOptions,
     active_checks: &[Box<dyn soroban_guard_checks::Check + Send + Sync>],
 ) -> i32 {
-    match scan_directory_with_checks(&opts.path, &opts.exclude, &opts.includes, active_checks) {
-        Ok((results, files_scanned, files_skipped, _check_panics)) => {
-            let findings: Vec<Finding> = results.into_iter().flat_map(|r| r.findings).collect();
-            let should_fail = findings.iter().any(|f| f.severity <= opts.fail_threshold);
+    let multi = opts.paths.len() > 1;
+    let base = if multi {
+        common_ancestor(&opts.paths)
+    } else {
+        None
+    };
 
-            // Produce the serialized payload for the selected structured format,
-            // then emit it via a single shared write-or-print path (Issue #430).
-            // All three formats use println! (trailing newline) as the convention.
-            let structured_payload: Option<Result<String, String>> = if opts.json {
-                Some(
-                    json_payload(&findings, files_scanned, files_skipped)
-                        .map_err(|e| e.to_string()),
-                )
-            } else if opts.sarif {
-                Some(
-                    serde_json::to_string_pretty(&build_sarif(&findings, files_skipped))
-                        .map_err(|e| e.to_string()),
-                )
-            } else if opts.markdown {
-                Some(Ok(render_markdown(&findings)))
-            } else {
-                None
-            };
+    let mut all_findings: Vec<Finding> = Vec::new();
+    let mut files_scanned = 0usize;
+    let mut files_skipped = 0usize;
 
-            if let Some(result) = structured_payload {
-                match result {
-                    Ok(payload) => {
-                        // `--quiet` suppresses console text only; a requested `--output`
-                        // file is a build artifact and must always be written, whether
-                        // the scan passes or fails (Issue #625).
-                        if let Some(ref out_path) = opts.output {
-                            if let Err(e) = write_output(out_path, &payload) {
-                                eprintln!("{} {}", "error:".red().bold(), e);
-                                return 2;
+    for path in &opts.paths {
+        match scan_directory_with_checks(path, &opts.exclude, &opts.includes, active_checks) {
+            Ok((results, scanned, skipped, _check_panics)) => {
+                files_scanned += scanned;
+                files_skipped += skipped;
+                for r in results {
+                    for mut f in r.findings {
+                        if let Some(ref base) = base {
+                            relativize_finding(&mut f, base);
+                        }
+                        all_findings.push(f);
+                    }
+                }
+            }
+            Err(e) => {
+                // A directory with several unparseable/unreadable files surfaces every
+                // one of them (issue #629) instead of just the first one rayon happened
+                // to observe; every other error prints as the single message it is.
+                let messages: Vec<String> = match &e {
+                    ScanError::Multiple(errs) => errs.iter().map(ToString::to_string).collect(),
+                    other => vec![other.to_string()],
+                };
+                let wants_json = opts
+                    .reports
+                    .iter()
+                    .any(|s| s.format == ReportFormat::Json);
+                if wants_json {
+                    let envelope =
+                        serde_json::json!({ "error": e.to_string(), "errors": messages });
+                    match serde_json::to_string_pretty(&envelope) {
+                        Ok(payload) => {
+                            // #669: --output must be written even when the scan errors so that
+                            // CI pipelines that unconditionally upload the output artifact get a
+                            // machine-readable error document instead of a missing file.
+                            let mut wrote = false;
+                            for spec in &opts.reports {
+                                if spec.format != ReportFormat::Json {
+                                    continue;
+                                }
+                                if let Some(ref out_path) = spec.file {
+                                    if let Err(write_err) = write_output(out_path, &payload) {
+                                        eprintln!("{} {}", "error:".red().bold(), write_err);
+                                    }
+                                    wrote = true;
+                                }
+                            }
+                            if !wrote {
+                                println!("{}", payload);
                             }
                         }
-                        if opts.output.is_none() && should_print_results(opts.quiet, should_fail) {
-                            println!("{payload}");
-                        }
+                        Err(json_err) => eprintln!("{} {}", "error:".red().bold(), json_err),
                     }
-                    Err(e) => {
+                } else {
+                    for message in &messages {
+                        eprintln!("{} {}", "error:".red().bold(), message);
+                    }
+                }
+                return 2;
+            }
+        }
+    }
+
+    let findings = dedupe_findings(all_findings);
+    let should_fail = findings.iter().any(|f| f.severity <= opts.fail_threshold);
+    let root_label = if multi {
+        base.map(|b| b.display().to_string())
+            .unwrap_or_else(|| ".".to_string())
+    } else {
+        opts.paths
+            .first()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| ".".to_string())
+    };
+
+    // Emit every requested report. `--quiet` suppresses console text only; a
+    // requested file is a build artifact and must always be written, whether
+    // the scan passes or fails (Issue #625).
+    if opts.reports.is_empty() {
+        if should_print_results(opts.quiet, should_fail) {
+            let (display, truncated) = truncate(&findings, opts.max_findings);
+            print_pretty(
+                &findings,
+                display,
+                files_scanned,
+                root_label.clone(),
+                truncated,
+            );
+        }
+    } else {
+        for spec in &opts.reports {
+            let payload = match render_report(
+                &spec.format,
+                &findings,
+                files_scanned,
+                files_skipped,
+                &root_label,
+                opts.max_findings,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("{} {}", "error:".red().bold(), e);
+                    return 2;
+                }
+            };
+            match &spec.file {
+                Some(out_path) => {
+                    if let Err(e) = write_output(out_path, &payload) {
                         eprintln!("{} {}", "error:".red().bold(), e);
                         return 2;
                     }
                 }
-            } else if should_print_results(opts.quiet, should_fail) {
-                let (display, truncated) = truncate(&findings, opts.max_findings);
-                print_pretty(
-                    &findings,
-                    display,
-                    files_scanned,
-                    opts.path.display().to_string(),
-                    truncated,
-                );
-            }
-
-            if opts.verbose {
-                eprintln!("Scanned {} file(s).", files_scanned);
-                if files_skipped > 0 {
-                    eprintln!("Skipped {} generated file(s) from analysis.", files_skipped);
-                }
-            }
-
-            if should_fail {
-                1
-            } else {
-                0
-            }
-        }
-        Err(e) => {
-            // A directory with several unparseable/unreadable files surfaces every
-            // one of them (issue #629) instead of just the first one rayon happened
-            // to observe; every other error prints as the single message it is.
-            let messages: Vec<String> = match &e {
-                ScanError::Multiple(errs) => errs.iter().map(ToString::to_string).collect(),
-                other => vec![other.to_string()],
-            };
-            if opts.json {
-                let envelope = serde_json::json!({ "error": e.to_string(), "errors": messages });
-                match serde_json::to_string_pretty(&envelope) {
-                    Ok(payload) => {
-                        // #669: --output must be written even when the scan errors so that
-                        // CI pipelines that unconditionally upload the output artifact get a
-                        // machine-readable error document instead of a missing file.
-                        if let Some(ref out_path) = opts.output {
-                            if let Err(write_err) = write_output(out_path, &payload) {
-                                eprintln!("{} {}", "error:".red().bold(), write_err);
-                            }
-                        } else {
-                            println!("{}", payload);
-                        }
+                None => {
+                    if should_print_results(opts.quiet, should_fail) {
+                        println!("{payload}");
                     }
-                    Err(json_err) => eprintln!("{} {}", "error:".red().bold(), json_err),
-                }
-            } else {
-                for message in &messages {
-                    eprintln!("{} {}", "error:".red().bold(), message);
                 }
             }
-            2
         }
+    }
+
+    if opts.verbose {
+        eprintln!("Scanned {} file(s).", files_scanned);
+        if files_skipped > 0 {
+            eprintln!("Skipped {} generated file(s) from analysis.", files_skipped);
+        }
+    }
+
+    if should_fail {
+        1
+    } else {
+        0
     }
 }
 
@@ -303,6 +551,7 @@ fn main() {
             sarif,
             markdown,
             output,
+            report,
             quiet,
             no_color,
             verbose,
@@ -317,13 +566,13 @@ fn main() {
             if no_color || std::env::var_os("NO_COLOR").is_some() {
                 colored::control::set_override(false);
             }
-            // Resolve scan path: CLI argument takes precedence, then config, then error.
+            // Resolve scan path(s): CLI arguments take precedence, then config, then error.
             // The current-directory config is only needed as a fallback for the scan
             // path itself, so it's only loaded when no path argument was given -
             // otherwise a malformed `./soroban-guard.toml` would abort scans of an
             // unrelated, explicitly-provided path (Issue #626).
-            let scan_path = if let Some(p) = path {
-                p
+            let scan_paths: Vec<PathBuf> = if !path.is_empty() {
+                path
             } else {
                 // Try to load soroban-guard.toml from current directory to get default path.
                 let config_for_default = match config::load(&PathBuf::from(".")) {
@@ -334,7 +583,7 @@ fn main() {
                     }
                 };
                 if let Some(config_path) = &config_for_default.scan.path {
-                    PathBuf::from(config_path)
+                    vec![PathBuf::from(config_path)]
                 } else {
                     eprintln!(
                         "{} no scan path provided and none found in soroban-guard.toml",
@@ -344,8 +593,24 @@ fn main() {
                 }
             };
 
-            // Load soroban-guard.toml, searching upward from the scan path.
-            let cfg = match config::load(&scan_path) {
+            // Resolve report destinations (legacy flags are sugar for a single --report).
+            let reports = match collect_report_specs(
+                json,
+                sarif,
+                markdown,
+                output.as_deref(),
+                &report,
+            ) {
+                Ok(specs) => specs,
+                Err(e) => emit_setup_error(&e, json),
+            };
+            if let Err(e) = validate_report_paths(&reports) {
+                emit_setup_error(&e, json);
+            }
+
+            // Load soroban-guard.toml, searching upward from the first scan path.
+            let first_path = &scan_paths[0];
+            let cfg = match config::load(first_path) {
                 Ok((c, config_path)) => {
                     if verbose {
                         match &config_path {
@@ -414,11 +679,8 @@ fn main() {
 
             // Build a ScanOptions struct to pass around cleanly.
             let opts = ScanOptions {
-                path: scan_path.clone(),
-                json,
-                sarif,
-                markdown,
-                output: output.clone(),
+                paths: scan_paths.clone(),
+                reports: reports.clone(),
                 quiet,
                 verbose,
                 fail_threshold,
@@ -437,11 +699,16 @@ fn main() {
                 }
             } else {
                 // Watch mode: set up a notify watcher, block until Ctrl-C.
+                let watch_label = scan_paths
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 eprintln!(
                     "{}",
                     format!(
                         "\nWatching {} for .rs file changes. Press Ctrl-C to exit.",
-                        scan_path.display()
+                        watch_label
                     )
                     .dimmed()
                 );
@@ -460,12 +727,14 @@ fn main() {
                     std::process::exit(2);
                 });
 
-                watcher
-                    .watch(&scan_path, RecursiveMode::Recursive)
-                    .unwrap_or_else(|e| {
-                        eprintln!("{} failed to watch path: {}", "error:".red().bold(), e);
-                        std::process::exit(2);
-                    });
+                for scan_path in &scan_paths {
+                    watcher
+                        .watch(scan_path, RecursiveMode::Recursive)
+                        .unwrap_or_else(|e| {
+                            eprintln!("{} failed to watch path: {}", "error:".red().bold(), e);
+                            std::process::exit(2);
+                        });
+                }
 
                 // Debounce window: coalesce filesystem events arriving within this
                 // duration into a single re-scan. A single atomic editor save produces
@@ -526,8 +795,13 @@ fn main() {
                             // format (--json / --sarif / --output).  Send to stderr so
                             // stdout stays clean for machine consumers.
                             let stdout_is_tty = std::io::stdout().is_terminal();
-                            let should_clear =
-                                !no_clear && !json && !sarif && output.is_none() && stdout_is_tty;
+                            let has_structured_report = reports
+                                .iter()
+                                .any(|s| s.format != ReportFormat::Pretty);
+                            let should_clear = !no_clear
+                                && !has_structured_report
+                                && reports.iter().all(|s| s.file.is_some())
+                                && stdout_is_tty;
                             if should_clear {
                                 eprint!("\x1B[2J\x1B[1;1H");
                                 let _ = io::stderr().flush();
@@ -996,6 +1270,20 @@ const CHECK_METADATA: &[CheckMeta] = &[
         rule: "Authorization check occurs after a storage write",
         long: Some("Reports functions that perform a storage write before their require_auth call, so unauthorized callers can still cause state changes."),
     },
+    CheckMeta {
+        name: "unchecked-math-cast",
+        severity: "medium",
+        short: "Flags lossy numeric casts in contract code",
+        rule: "Numeric cast may silently truncate or wrap",
+        long: Some("Reports `as` casts between integer types that can silently truncate or wrap values."),
+    },
+    CheckMeta {
+        name: "missing-storage-key-namespace",
+        severity: "low",
+        short: "Flags storage keys that are not namespaced",
+        rule: "Storage key is not namespaced by contract or domain",
+        long: Some("Reports storage keys that use bare symbols without a contract or domain namespace prefix."),
+    },
 ];
 
 fn check_meta(name: &str) -> Option<&'static CheckMeta> {
@@ -1167,27 +1455,28 @@ fn style_check_name(check_name: &str, severity: Severity) -> String {
     }
 }
 
-fn print_pretty(
+fn render_pretty(
     findings: &[Finding],
     display: &[Finding],
     files_scanned: usize,
     root_label: String,
     truncated_count: usize,
-) {
-    println!();
-    println!(
-        "{} {}",
+) -> String {
+    let mut out = String::new();
+    out.push('\n');
+    out.push_str(&format!(
+        "{} {}\n",
         "Soroban Guard Core".cyan().bold(),
         format!("(scan: {})", root_label).dimmed()
-    );
-    println!();
+    ));
+    out.push('\n');
 
     if display.is_empty() && truncated_count == 0 {
-        println!("  {}", "No issues found.".green());
-        println!();
+        out.push_str(&format!("  {}\n", "No issues found.".green()));
+        out.push('\n');
     } else {
         let total = display.len() + truncated_count;
-        println!("  {} finding(s):\n", total.to_string().yellow().bold());
+        out.push_str(&format!("  {} finding(s):\n\n", total.to_string().yellow().bold()));
 
         for (i, f) in display.iter().enumerate() {
             let sev = match f.severity {
@@ -1196,40 +1485,58 @@ fn print_pretty(
                 Severity::Low => "LOW".white(),
             };
             let check = style_check_name(&f.check_name, f.severity);
-            println!(
-                "  {}  {}  {}  {}",
+            out.push_str(&format!(
+                "  {}  {}  {}  {}\n",
                 format!("[{}]", i + 1).dimmed(),
                 sev,
                 format!("{}:{}", f.file_path, f.line).bright_white(),
                 check
-            );
-            println!("         {} `{}`", "function:".dimmed(), f.function_name);
-            println!("         {}", f.description);
+            ));
+            out.push_str(&format!(
+                "         {} `{}`\n",
+                "function:".dimmed(),
+                f.function_name
+            ));
+            out.push_str(&format!("         {}\n", f.description));
             if let Some(suggestion) = &f.suggestion {
-                println!("         {} {}", "suggestion:".dimmed(), suggestion);
+                out.push_str(&format!("         {} {}\n", "suggestion:".dimmed(), suggestion));
             }
             if let Some(url) = &f.rule_url {
                 let link = hyperlink(url, url.as_str());
-                println!("         {} {}", "docs:".dimmed(), link);
+                out.push_str(&format!("         {} {}\n", "docs:".dimmed(), link));
             }
-            println!();
+            out.push('\n');
         }
 
         if truncated_count > 0 {
-            println!(
-                "  {}",
+            out.push_str(&format!(
+                "  {}\n",
                 format!(
                     "... (truncated — {} more finding(s) not shown, use --max-findings 0 for all)",
                     truncated_count
                 )
                 .yellow()
-            );
-            println!();
+            ));
+            out.push('\n');
         }
     }
 
-    println!("  {}", summary_text(findings, files_scanned));
-    println!();
+    out.push_str(&format!("  {}\n", summary_text(findings, files_scanned)));
+    out.push('\n');
+    out
+}
+
+fn print_pretty(
+    findings: &[Finding],
+    display: &[Finding],
+    files_scanned: usize,
+    root_label: String,
+    truncated_count: usize,
+) {
+    print!(
+        "{}",
+        render_pretty(findings, display, files_scanned, root_label, truncated_count)
+    );
 }
 
 #[cfg(test)]

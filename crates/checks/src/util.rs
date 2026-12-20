@@ -328,6 +328,64 @@ pub(crate) fn is_invoke_contract_method_name(name: &str) -> bool {
     )
 }
 
+/// Is `expr` a call to `env.current_contract_address()` (or a reference to it,
+/// e.g. `&env.current_contract_address()`)? `env_name` is the name of the `Env`
+/// parameter in scope.
+pub(crate) fn is_current_contract_address_call(expr: &Expr, env_name: &str) -> bool {
+    match expr {
+        Expr::Reference(r) => is_current_contract_address_call(&r.expr, env_name),
+        Expr::Paren(p) => is_current_contract_address_call(&p.expr, env_name),
+        Expr::MethodCall(m) => {
+            m.method == "current_contract_address"
+                && matches!(&*m.receiver, Expr::Path(p) if p.path.is_ident(env_name))
+        }
+        _ => false,
+    }
+}
+
+/// Is `name` one of the token-client methods the checks care about:
+/// `transfer`, `transfer_from`, `mint`, `burn`, or `decimals`?
+pub(crate) fn is_token_client_method_name(name: &str) -> bool {
+    matches!(
+        name,
+        "transfer" | "transfer_from" | "mint" | "burn" | "decimals"
+    )
+}
+
+/// Resolve `const` items in `file` to their integer literal values, keyed by
+/// identifier name. Only simple `const NAME: T = <int literal>;` items (with
+/// optional unary minus and optional `_` separators) are resolved; anything
+/// more complex is skipped.
+pub(crate) fn const_int_values(file: &syn::File) -> std::collections::HashMap<String, i128> {
+    let mut out = std::collections::HashMap::new();
+    for item in &file.items {
+        let Item::Const(c) = item else {
+            continue;
+        };
+        if let Some(value) = expr_as_int_literal(&c.expr) {
+            out.insert(c.ident.to_string(), value);
+        }
+    }
+    out
+}
+
+/// Evaluate `expr` as an integer literal, optionally negated and/or wrapped in
+/// parentheses. Returns `None` for anything else.
+pub(crate) fn expr_as_int_literal(expr: &Expr) -> Option<i128> {
+    match expr {
+        Expr::Lit(lit) => match &lit.lit {
+            syn::Lit::Int(int) => int.base10_parse::<i128>().ok(),
+            _ => None,
+        },
+        Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Neg(_)) => {
+            expr_as_int_literal(&unary.expr).map(|v| -v)
+        }
+        Expr::Paren(paren) => expr_as_int_literal(&paren.expr),
+        Expr::Group(group) => expr_as_int_literal(&group.expr),
+        _ => None,
+    }
+}
+
 /// Returns the name of the first parameter whose type is `Env` (or `soroban_sdk::Env`).
 pub fn env_param_name(sig: &Signature) -> Option<String> {
     for arg in &sig.inputs {

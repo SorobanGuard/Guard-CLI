@@ -91,6 +91,18 @@ Emit SARIF 2.1.0 for GitHub Code Scanning:
 cargo run -p soroban-guard-cli -- scan ./path/to/contract-crate --sarif > findings.sarif
 ```
 
+Scan several paths in one run — findings are merged, deduplicated, and reported with a single exit code:
+
+```bash
+cargo run -p soroban-guard-cli -- scan contracts/a contracts/b
+```
+
+Write several report formats at once with a repeatable `--report <FORMAT>=<FILE>` (`json`, `sarif`, `markdown`, or `pretty`; `-` means stdout, at most once):
+
+```bash
+cargo run -p soroban-guard-cli -- scan . --report sarif=results.sarif --report markdown=comment.md --report json=-
+```
+
 List the checks that run by default:
 
 ```bash
@@ -301,6 +313,8 @@ Guard CLI is designed to sit at the gate of your Stellar deployment pipeline. So
 - `--json` output can be piped into any dashboard or audit log.
 - `--sarif` emits SARIF 2.1.0 for GitHub Advanced Security and other code scanning integrations.
 - `--output findings.json` writes JSON output to disk for CI logs that should stay clean.
+- `--report sarif=results.sarif --report markdown=comment.md --report json=-` produces all three from a single scan.
+- `scan contracts/a contracts/b` scans multiple crates in one pass with a single exit code.
 
 ### Deployment workflow
 
@@ -328,7 +342,9 @@ stellar contract deploy \
 
 ```yaml
 - name: Guard CLI scan
-  run: cargo run -p soroban-guard-cli -- scan ./my-contract --sarif --output findings.sarif
+  run: |
+    cargo run -p soroban-guard-cli -- scan contracts/a contracts/b \
+      --report sarif=results.sarif --report markdown=comment.md --report json=-
   # exits 1 on High findings — blocks the workflow
 
 - name: Build WASM
