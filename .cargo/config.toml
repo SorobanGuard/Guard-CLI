@@ -1,0 +1,3 @@
+# `cargo xtask <task>` runs the repository's maintenance tasks (see xtask/).
+[alias]
+xtask = "run --quiet --locked --manifest-path xtask/Cargo.toml --"

@@ -26,14 +26,25 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
 
+      # Every cargo step below passes --locked, so a Cargo.toml change without
+      # the matching Cargo.lock fails here, with a clear message, instead of
+      # CI silently resolving new versions.
+      - name: Cargo.lock is up to date
+        shell: bash
+        run: |
+          cargo metadata --locked --format-version 1 > /dev/null || {
+            echo "::error file=Cargo.lock::Cargo.lock is out of date with Cargo.toml. Run 'cargo update --workspace' (or any cargo build) locally and commit Cargo.lock."
+            exit 1
+          }
+
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: Build
-        run: cargo build --workspace --release
+        run: cargo build --locked --workspace --release
 
   msrv:
     name: MSRV (1.74)
@@ -48,7 +59,12 @@ jobs:
           shared-key: msrv
 
       - name: Check MSRV
-        run: cargo check --workspace
+        run: cargo check --locked --workspace
+
+      # `cargo xtask` is its own workspace (no dependencies); its tests scaffold
+      # a check in a temporary copy of the repo and cargo-check it.
+      - name: xtask tests
+        run: cargo test --locked --manifest-path xtask/Cargo.toml
 
   fixture-check:
     runs-on: ubuntu-latest

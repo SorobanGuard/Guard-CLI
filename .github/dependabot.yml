@@ -1,10 +1,22 @@
 version: 2
 updates:
+  # One grouped PR a week for minor and patch updates. Semver-major bumps are
+  # never opened automatically: they are done by hand with an MSRV check (see
+  # CONTRIBUTING.md, "Dependency updates").
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
+    groups:
+      minor-and-patch:
+        update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    commit-message:
+      prefix: "chore(deps)"
+    labels: ["dependencies"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
