@@ -345,7 +345,7 @@ fn main() {
             };
 
             // Load soroban-guard.toml, searching upward from the scan path.
-            let cfg = match config::load(&scan_path) {
+            let (cfg, config_path) = match config::load(&scan_path) {
                 Ok((c, config_path)) => {
                     if verbose {
                         match &config_path {
@@ -353,7 +353,7 @@ fn main() {
                             None => eprintln!("No soroban-guard.toml found"),
                         }
                     }
-                    c.unwrap_or_default()
+                    (c.unwrap_or_default(), config_path)
                 }
                 Err(e) => {
                     emit_setup_error(&e.to_string(), json);
@@ -412,6 +412,36 @@ fn main() {
             let extra_sensitive = &cfg.checks.sensitive_names.extra;
             let active_checks = default_checks_with_config(&all_disabled, extra_sensitive);
 
+            // Merge config [scan] include/exclude globs with CLI flags (CLI values are
+            // added, never replacing config values), matching how --disable-check merges
+            // with [checks] disabled. Config globs are relative to the config file's
+            // directory, so resolve them against that directory before scanning.
+            let config_dir: Option<PathBuf> = config_path
+                .as_ref()
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf);
+            let resolve_globs = |globs: &[String]| -> Vec<String> {
+                globs
+                    .iter()
+                    .map(|glob| match &config_dir {
+                        Some(dir) => dir.join(glob).to_string_lossy().into_owned(),
+                        None => glob.clone(),
+                    })
+                    .collect()
+            };
+            let mut all_includes: Vec<String> = resolve_globs(&cfg.scan.include);
+            for pattern in &include {
+                if !all_includes.contains(pattern) {
+                    all_includes.push(pattern.clone());
+                }
+            }
+            let mut all_excludes: Vec<String> = resolve_globs(&cfg.scan.exclude);
+            for pattern in &exclude {
+                if !all_excludes.contains(pattern) {
+                    all_excludes.push(pattern.clone());
+                }
+            }
+
             // Build a ScanOptions struct to pass around cleanly.
             let opts = ScanOptions {
                 path: scan_path.clone(),
@@ -422,8 +452,8 @@ fn main() {
                 quiet,
                 verbose,
                 fail_threshold,
-                exclude: exclude.clone(),
-                includes: include.clone(),
+                exclude: all_excludes,
+                includes: all_includes,
                 max_findings,
             };
 
@@ -643,6 +673,10 @@ const STARTER_CONFIG: &str = r#"# Soroban Guard project defaults.
 # Fail the scan when findings at or above this severity are present.
 # Allowed values: "high", "medium", "low".
 min_severity = "high"
+# Default glob patterns (relative to this file's directory) merged with
+# --include / --exclude flags. Uncomment to restrict or skip files.
+# include = ["src/**/*.rs"]
+# exclude = ["src/generated/**", "src/mock_*.rs"]
 
 [checks]
 # Check names to skip entirely, as shown by `soroban-guard list-checks`.

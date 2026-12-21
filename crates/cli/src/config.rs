@@ -26,6 +26,16 @@ pub struct ScanConfig {
     /// process exits `1` when a finding at or above this severity is present.
     /// This does **not** filter findings out of the printed output.
     pub min_severity: Option<String>,
+    /// Default include globs, merged with (not replaced by) `--include`.
+    ///
+    /// Patterns are resolved relative to the directory containing the config
+    /// file (see [`resolve_globs`]).
+    pub include: Vec<String>,
+    /// Default exclude globs, merged with (not replaced by) `--exclude`.
+    ///
+    /// Patterns are resolved relative to the directory containing the config
+    /// file (see [`resolve_globs`]).
+    pub exclude: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -102,6 +112,28 @@ pub fn load_from_path(config_path: &Path) -> Result<(Option<GuardConfig>, Option
     let cfg: GuardConfig = toml::from_str(&raw)
         .map_err(|e| format!("{}: {e}", config_path.display()))?;
     Ok((Some(cfg), Some(config_path.to_path_buf())))
+}
+
+/// Resolve config glob patterns relative to the config file's directory.
+///
+/// Relative patterns are joined onto the parent directory of `config_path`
+/// (so `src/generated/**` in `/repo/soroban-guard.toml` becomes
+/// `/repo/src/generated/**`); absolute patterns are left untouched. The
+/// result is rendered as a string suitable for passing to the CLI's glob
+/// matcher.
+pub fn resolve_globs(config_path: &Path, patterns: &[String]) -> Vec<String> {
+    let base = config_path.parent().unwrap_or_else(|| Path::new("."));
+    patterns
+        .iter()
+        .map(|pattern| {
+            let p = Path::new(pattern);
+            if p.is_absolute() {
+                pattern.clone()
+            } else {
+                base.join(p).to_string_lossy().into_owned()
+            }
+        })
+        .collect()
 }
 
 /// Resolve the config to use, honoring the CLI flags.
@@ -308,5 +340,58 @@ mod tests {
         assert!(err.contains("soroban-guard.toml"), "{err}");
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn parses_scan_include_and_exclude_globs() {
+        let root = temp_root("globs");
+        fs::write(
+            root.join("soroban-guard.toml"),
+            "[scan]\ninclude = [\"src/**/*.rs\"]\nexclude = [\"src/generated/**\", \"src/mock_*.rs\"]\n",
+        )
+        .unwrap();
+
+        let (cfg, _) = load(&root).unwrap();
+        let scan = cfg.unwrap().scan;
+        assert_eq!(scan.include, vec!["src/**/*.rs".to_string()]);
+        assert_eq!(
+            scan.exclude,
+            vec!["src/generated/**".to_string(), "src/mock_*.rs".to_string()]
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unknown_key_inside_scan_table_is_rejected() {
+        let root = temp_root("unknown-scan-key");
+        fs::write(
+            root.join("soroban-guard.toml"),
+            "[scan]\nexcludes = [\"src/generated/**\"]\n",
+        )
+        .unwrap();
+
+        let err = load(&root).unwrap_err();
+        assert!(err.contains("soroban-guard.toml"), "{err}");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resolve_globs_joins_relative_patterns_onto_the_config_directory() {
+        let config_path = Path::new("/repo/config/soroban-guard.toml");
+        let patterns = vec![
+            "src/generated/**".to_string(),
+            "/abs/path/*.rs".to_string(),
+        ];
+
+        let resolved = resolve_globs(config_path, &patterns);
+        assert_eq!(
+            resolved,
+            vec![
+                "/repo/config/src/generated/**".to_string(),
+                "/abs/path/*.rs".to_string(),
+            ]
+        );
     }
 }
