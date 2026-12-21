@@ -1,0 +1,13 @@
+[package]
+name = "xtask"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.74"
+publish = false
+description = "Repository maintenance tasks for Guard-CLI (run with `cargo xtask`)"
+
+# Its own workspace: xtask is not part of the published crates, needs no
+# dependencies, and doesn't touch the root Cargo.toml or Cargo.lock.
+[workspace]
+
+[dependencies]

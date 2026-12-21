@@ -33,6 +33,8 @@ Release managers should follow the [crates.io release process](docs/release.md).
    cargo test --workspace
    ```
 
+   CI runs these with `--locked`, so commit `Cargo.lock` with any `Cargo.toml` change. Dependency update policy (grouped Dependabot PRs, majors by hand with an MSRV check): [docs/dependency-updates.md](docs/dependency-updates.md).
+
 4. **Run the CLI** against bundled fixtures:
 
    ```bash
@@ -126,6 +128,8 @@ Drive the visitor with `visit::visit_file(&mut v, &file)` or `v.visit_block(&fun
 Use [`crates/checks/src/auth.rs`](crates/checks/src/auth.rs) as the canonical layout: a `const CHECK_NAME`, a unit struct, `impl Check`, private helpers, and a `#[cfg(test)]` module using `syn::parse_file` with `Result`-returning tests.
 
 ### Step-by-step
+
+> **Shortcut:** `cargo xtask new-check my-rule --severity medium` scaffolds every piece below: the module with a unit-test stub, its registration in `crates/checks/src/lib.rs`, a `CHECK_METADATA` row in `crates/cli/src/main.rs`, the `test-contracts/my-rule-safe` / `-vulnerable` crates, a `docs/checks.md` section and an (ignored) `assert_fixture_pair` test. It refuses to overwrite anything. Fill in the `TODO`s, then remove the `#[ignore]` once the check detects its fixture.
 
 1. **Copy the file** — `cp crates/checks/src/auth.rs crates/checks/src/my_rule.rs` and rename:
    - `CHECK_NAME` → your stable rule id (e.g. `"my-rule"`).
