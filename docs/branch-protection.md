@@ -12,6 +12,7 @@ Recommended GitHub branch rule for `main`:
   - `Security / security-audit`
 - Restrict force pushes and branch deletion.
 - Require CODEOWNERS review for files covered by `.github/CODEOWNERS`.
+- Also require the `Conventional Commits title` check (`.github/workflows/pr-title.yml`), so every squash-merge commit is a Conventional Commit and changelogs can be generated. The `Labeler` and `Corpus scan` workflows are informational and must not be required.
 
 The repository CI workflow uses the stable Rust toolchain so it can read the
 current Cargo lockfile format and should be the required merge gate for changes

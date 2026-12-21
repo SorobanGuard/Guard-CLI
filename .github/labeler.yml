@@ -1,0 +1,20 @@
+# Labels added to pull requests by the paths they touch (#1183), read by
+# .github/workflows/labeler.yml. Every label here already exists in the repo.
+checks-crate:
+  - changed-files:
+      - any-glob-to-any-file: "crates/checks/**"
+cli-crate:
+  - changed-files:
+      - any-glob-to-any-file: "crates/cli/**"
+analyzer-crate:
+  - changed-files:
+      - any-glob-to-any-file: "crates/analyzer/**"
+ci:
+  - changed-files:
+      - any-glob-to-any-file: ".github/**"
+documentation:
+  - changed-files:
+      - any-glob-to-any-file: ["docs/**", "*.md"]
+testing:
+  - changed-files:
+      - any-glob-to-any-file: ["test-contracts/**", "crates/*/tests/**"]

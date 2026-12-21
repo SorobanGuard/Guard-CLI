@@ -1,0 +1,62 @@
+{
+  "repos": {
+    "soroban-examples": {
+      "commit": "2c482d3eafba836731fcde04569bf07aeac0aeaa",
+      "counts": {
+        "forbidden-std-imports|high": 9,
+        "large-loop|medium": 11,
+        "missing-balance-check|high": 7,
+        "missing-event-emission|medium": 54,
+        "missing-event-for-admin-change|medium": 1,
+        "missing-input-length-bound|medium": 11,
+        "missing-nonce|medium": 22,
+        "missing-require-auth|high": 27,
+        "missing-ttl-extension|low": 10,
+        "missing-zero-address-check|medium": 2,
+        "panic-in-contract|medium": 41,
+        "re-initialization-risk|high": 1,
+        "self-transfer|medium": 3,
+        "symbol-key-collision|medium": 1,
+        "unbounded-vec-growth|medium": 1,
+        "unchecked-arithmetic|high": 16,
+        "unchecked-arithmetic|low": 7,
+        "unchecked-arithmetic|medium": 15,
+        "unchecked-divisor|high": 8,
+        "unchecked-token-amount|medium": 9,
+        "uninitialized-storage-read|high": 24,
+        "unprotected-admin|high": 1,
+        "unprotected-token-mint|high": 2,
+        "unsafe-randomness|high": 2,
+        "unsafe-storage-patterns|medium": 2
+      }
+    },
+    "openzeppelin-stellar-contracts": {
+      "commit": "7b3274c8c9b0fc3a5044c59a83f4f578c8b6cd3f",
+      "counts": {
+        "forbidden-std-imports|high": 81,
+        "hardcoded-address|medium": 2,
+        "large-loop|medium": 15,
+        "missing-event-emission|medium": 66,
+        "missing-input-length-bound|medium": 59,
+        "missing-nonce|medium": 34,
+        "missing-require-auth|high": 59,
+        "missing-ttl-extension|low": 24,
+        "missing-zero-address-check|medium": 1,
+        "panic-in-contract|medium": 122,
+        "re-initialization-risk|high": 1,
+        "self-transfer|medium": 29,
+        "symbol-key-collision|medium": 13,
+        "unchecked-arithmetic|high": 8,
+        "unchecked-arithmetic|low": 4,
+        "unchecked-arithmetic|medium": 3,
+        "unchecked-invoke-return|medium": 1,
+        "unchecked-token-amount|medium": 13,
+        "uninitialized-storage-read|high": 35,
+        "unprotected-admin|high": 3,
+        "unprotected-contract-deployment|high": 2,
+        "unprotected-token-mint|high": 1,
+        "unsafe-storage-patterns|medium": 7
+      }
+    }
+  }
+}

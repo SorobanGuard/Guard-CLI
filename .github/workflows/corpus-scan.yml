@@ -1,0 +1,60 @@
+name: Corpus scan
+
+# Weekly false-positive drift check against real third-party Soroban code
+# (#1184). It never runs on pull requests and never gates a merge: when counts
+# drift it uploads the report and opens or refreshes one tracking issue.
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: corpus-scan
+  cancel-in-progress: false
+
+jobs:
+  corpus-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build soroban-guard
+        run: cargo build --locked --release -p soroban-guard-cli
+
+      - name: Scan the pinned corpus
+        id: scan
+        run: node .github/scripts/corpus-scan.mjs --bin target/release/soroban-guard --work "$RUNNER_TEMP/corpus"
+
+      - name: Upload the drift report
+        if: steps.scan.outputs.drift == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: corpus-drift
+          path: |
+            ${{ runner.temp }}/corpus/corpus-report.md
+            ${{ runner.temp }}/corpus/corpus-counts.json
+
+      - name: Open or refresh the tracking issue
+        if: steps.scan.outputs.drift == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Corpus scan: false-positive drift"
+          { cat "$RUNNER_TEMP/corpus/corpus-report.md"; echo; echo "Run: $RUN_URL"; } > "$RUNNER_TEMP/issue-body.md"
+          number=$(gh issue list --state open --search "\"$title\" in:title" --json number,title \
+            --jq ".[] | select(.title == \"$title\") | .number" | head -n1)
+          if [ -n "$number" ]; then
+            gh issue edit "$number" --body-file "$RUNNER_TEMP/issue-body.md"
+            gh issue comment "$number" --body "Refreshed by $RUN_URL"
+          else
+            gh issue create --title "$title" --body-file "$RUNNER_TEMP/issue-body.md"
+          fi

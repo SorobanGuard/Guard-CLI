@@ -1,0 +1,42 @@
+name: PR title
+
+# Pull request titles become the squash-merge commit, so they must follow
+# Conventional Commits for changelog and release-note generation (#1182).
+# pull_request_target reads only the title; no PR code is checked out.
+on:
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  pull-requests: read
+
+jobs:
+  conventional-title:
+    name: Conventional Commits title
+    runs-on: ubuntu-latest
+    steps:
+      - uses: amannn/action-semantic-pull-request@0723387faaf9b38adef4775cd42cfd5155ed6017 # v5.5.3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          types: |
+            feat
+            fix
+            docs
+            test
+            ci
+            chore
+            refactor
+            perf
+            build
+          scopes: |
+            checks
+            cli
+            analyzer
+            docs
+            ci
+            deps
+          requireScope: false
+          subjectPattern: ^(?![A-Z]).+$
+          subjectPatternError: |
+            The subject "{subject}" in "{title}" should start with a lowercase letter, e.g. "fix(checks): handle nested impls".

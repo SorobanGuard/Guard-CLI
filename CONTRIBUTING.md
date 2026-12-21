@@ -54,7 +54,7 @@ Release managers should follow the [crates.io release process](docs/release.md).
 
 ### Commit hygiene
 
-Prefer **small, focused commits** (one logical change per commit): a single check, a doc section, or a test fixture pair. This makes review and `git bisect` straightforward. Aim for **clear commit messages** in [Conventional Commits](https://www.conventionalcommits.org/) style (`feat(checks): …`, `fix(cli): …`, `docs: …`).
+Prefer **small, focused commits** (one logical change per commit): a single check, a doc section, or a test fixture pair. This makes review and `git bisect` straightforward. Aim for **clear commit messages** in [Conventional Commits](https://www.conventionalcommits.org/) style (`feat(checks): …`, `fix(cli): …`, `docs: …`). **Pull request titles** become the squash-merge commit, so they must use the same `type(scope): subject` format: `type` is one of `feat`, `fix`, `docs`, `test`, `ci`, `chore`, `refactor`, `perf` or `build`; the optional `scope` is one of `checks`, `cli`, `analyzer`, `docs`, `ci` or `deps`; the subject starts lowercase. The **PR title** check enforces it, e.g. `fix(checks): handle nested impl blocks`.
 
 ---
 

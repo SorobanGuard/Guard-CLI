@@ -1,0 +1,17 @@
+{
+  "$comment": "Public Soroban repositories the weekly corpus scan (#1184) checks out at fixed commits. Changing a commit or adding a repo is a reviewed change: regenerate corpus-baseline.json in the same PR (see docs/corpus-scan.md). Nothing from these repositories is committed, only finding counts.",
+  "repos": [
+    {
+      "name": "soroban-examples",
+      "url": "https://github.com/stellar/soroban-examples",
+      "commit": "2c482d3eafba836731fcde04569bf07aeac0aeaa",
+      "license": "Apache-2.0"
+    },
+    {
+      "name": "openzeppelin-stellar-contracts",
+      "url": "https://github.com/OpenZeppelin/stellar-contracts",
+      "commit": "7b3274c8c9b0fc3a5044c59a83f4f578c8b6cd3f",
+      "license": "MIT"
+    }
+  ]
+}
