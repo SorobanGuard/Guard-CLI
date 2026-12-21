@@ -18,5 +18,10 @@ fn init_writes_exactly_one_trailing_newline() {
     let contents = std::fs::read_to_string(root.join("soroban-guard.toml")).unwrap();
     assert!(contents.ends_with("extra = []\n"));
     assert!(!contents.ends_with("\n\n"));
+    assert!(contents.contains("[scan]"), "expected [scan] section in generated config:\n{contents}");
+    assert!(
+        contents.contains("include") && contents.contains("exclude"),
+        "expected include/exclude entries in generated config:\n{contents}"
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
