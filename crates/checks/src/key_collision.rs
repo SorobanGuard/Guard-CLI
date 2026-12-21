@@ -112,14 +112,29 @@ fn emit_findings(symbol_keys: &KeyMap, findings: &mut Vec<Finding>) {
                         "https://github.com/SorobanGuard/Guard-CLI/blob/main/docs/checks.md#symbol-key-collision-medium"
                             .to_string(),
                     ),
-                    suggestion: Some(format!(
-                        "Rename one of the duplicate `symbol_short!(\"{key}\")` / \
-                         `Symbol::new(…, \"{key}\")` usages to a unique key to avoid \
-                         accidental storage slot collisions."
-                    )),
+                    suggestion: Some(duplicate_key_suggestion(key)),
                 });
             }
         }
+    }
+}
+
+/// Same length rules as event-symbol suggestions: `symbol_short!` only up to 9
+/// characters, `Symbol::new` up to 32, otherwise a placeholder.
+fn duplicate_key_suggestion(key: &str) -> String {
+    match key.chars().count() {
+        0..=9 => format!(
+            "Rename one of the duplicate `symbol_short!(\"{key}\")` / \
+             `Symbol::new(…, \"{key}\")` usages to a unique key to avoid \
+             accidental storage slot collisions."
+        ),
+        10..=32 => format!(
+            "Rename one of the duplicate `Symbol::new(&env, \"{key}\")` usages \
+             to a unique key to avoid accidental storage slot collisions."
+        ),
+        _ => "Rename one of the duplicate `<event_name>` usages to a unique key \
+              to avoid accidental storage slot collisions."
+            .to_string(),
     }
 }
 
