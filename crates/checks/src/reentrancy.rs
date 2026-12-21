@@ -144,7 +144,43 @@ impl<'ast> Visit<'ast> for ReentrancyVisitor {
 
         // After the if expression, state is the union of both branches (conservative).
         self.wrote = then_visitor.wrote || else_visitor.wrote;
-        self.re_read_after_write = then_visitor.re_read_after_write && else_visitor.re_read_after_write;
+        self.re_read_after_write =
+            then_visitor.re_read_after_write && else_visitor.re_read_after_write;
+    }
+
+    /// Each `match` arm starts from the state before the `match`. The scrutinee
+    /// and that arm's guard are visited before the arm body. The exit state is
+    /// the conservative union of every arm, mirroring `visit_expr_if`.
+    fn visit_expr_match(&mut self, expr_match: &'ast syn::ExprMatch) {
+        let wrote_before = self.wrote;
+        let re_read_before = self.re_read_after_write;
+
+        if expr_match.arms.is_empty() {
+            self.visit_expr(&expr_match.expr);
+            return;
+        }
+
+        let mut any_wrote = false;
+        let mut all_re_read = true;
+        for arm in &expr_match.arms {
+            let mut arm_visitor = ReentrancyVisitor {
+                wrote: wrote_before,
+                re_read_after_write: re_read_before,
+                invoke_after_write_line: self.invoke_after_write_line,
+            };
+            arm_visitor.visit_expr(&expr_match.expr);
+            if let Some((_, guard)) = &arm.guard {
+                arm_visitor.visit_expr(guard);
+            }
+            arm_visitor.visit_expr(&arm.body);
+            if self.invoke_after_write_line.is_none() {
+                self.invoke_after_write_line = arm_visitor.invoke_after_write_line;
+            }
+            any_wrote |= arm_visitor.wrote;
+            all_re_read &= arm_visitor.re_read_after_write;
+        }
+        self.wrote = any_wrote;
+        self.re_read_after_write = all_re_read;
     }
 }
 
@@ -319,5 +355,36 @@ impl C {
             1,
             "write then invoke in same branch should still be flagged; got: {hits:#?}"
         );
+    }
+
+    fn match_src(body: &str) -> String {
+        format!(
+            "use soroban_sdk::{{contractimpl, Env, Address}};\n\
+             pub struct C;\n\
+             #[contractimpl]\n\
+             impl C {{\n\
+                 pub fn f(env: Env, kind: u32, to: Address, amount: i128) {{\n\
+                     {body}\n\
+                 }}\n\
+             }}\n"
+        )
+    }
+
+    #[test]
+    fn match_arms_do_not_leak_state() {
+        let call = "env.invoke_contract::<()>(&to, &soroban_sdk::symbol_short!(\"cb\"), soroban_sdk::vec![&env]);";
+        let write = "env.storage().persistent().set(&to, &amount);";
+        let disjoint = run(&match_src(&format!(
+            "match kind {{ 0 => {{ {write} }} _ => {{ {call} }} }}"
+        )));
+        assert!(disjoint.is_empty(), "{disjoint:#?}");
+        let same = run(&match_src(&format!(
+            "match kind {{ 0 => {{ {write} {call} }} _ => {{}} }}"
+        )));
+        assert_eq!(same.len(), 1, "{same:#?}");
+        let before = run(&match_src(&format!(
+            "{write} match kind {{ _ => {{ {call} }} }}"
+        )));
+        assert_eq!(before.len(), 1, "{before:#?}");
     }
 }
