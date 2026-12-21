@@ -1,0 +1,15 @@
+# Rendered by packaging/render-windows-manifests.py for each release.
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: SorobanGuard.SorobanGuard
+PackageVersion: {version}
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: soroban-guard.exe
+    PortableCommandAlias: soroban-guard
+Installers:
+  - Architecture: x64
+    InstallerUrl: {url}
+    InstallerSha256: {sha256}
+ManifestType: installer
+ManifestVersion: 1.6.0
