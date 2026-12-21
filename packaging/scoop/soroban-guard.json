@@ -1,0 +1,26 @@
+{
+    "version": "0.1.0",
+    "description": "Static analyzer for Soroban smart contracts",
+    "homepage": "https://github.com/SorobanGuard/Guard-CLI",
+    "license": "MIT|Apache-2.0",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/SorobanGuard/Guard-CLI/releases/download/v0.1.0/soroban-guard-v0.1.0-x86_64-pc-windows-msvc.zip",
+            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+    },
+    "bin": "soroban-guard.exe",
+    "checkver": {
+        "github": "https://github.com/SorobanGuard/Guard-CLI"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/SorobanGuard/Guard-CLI/releases/download/v$version/soroban-guard-v$version-x86_64-pc-windows-msvc.zip",
+                "hash": {
+                    "url": "$url.sha256"
+                }
+            }
+        }
+    }
+}

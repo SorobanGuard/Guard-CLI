@@ -1,0 +1,85 @@
+# Windows binary, Scoop and winget manifests for a release (issue #1178).
+#
+# On a `v*` tag: builds soroban-guard.exe for x86_64-pc-windows-msvc, uploads
+# `soroban-guard-<tag>-x86_64-pc-windows-msvc.zip` and its `.sha256` to the
+# GitHub release, renders the Scoop and winget manifests for that zip, and
+# keeps them as a workflow artifact. When the WINGET_TOKEN secret is set (a
+# classic PAT with public_repo), the winget manifests are also submitted to
+# microsoft/winget-pkgs with wingetcreate. See docs/release.md.
+name: Release (Windows)
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build, e.g. v0.2.0"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      TARGET: x86_64-pc-windows-msvc
+      # Job-level so the submit step's `if:` can see whether it is set.
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked -p soroban-guard-cli --target $env:TARGET
+
+      - name: Package zip and checksum
+        id: pkg
+        shell: pwsh
+        run: |
+          $name = "soroban-guard-$env:TAG-$env:TARGET.zip"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "target/$env:TARGET/release/soroban-guard.exe" dist/
+          Copy-Item LICENSE-MIT, LICENSE-APACHE, README.md dist/
+          Compress-Archive -Path dist/* -DestinationPath $name -Force
+          $hash = (Get-FileHash $name -Algorithm SHA256).Hash.ToLower()
+          "$hash" | Out-File -Encoding ascii -NoNewline "$name.sha256"
+          "zip=$name" >> $env:GITHUB_OUTPUT
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+
+      - name: Smoke test the binary
+        run: dist/soroban-guard.exe --version
+
+      - name: Upload to the GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --verify-tag --title "$TAG" --notes "See CHANGELOG.md"
+          gh release upload "$TAG" "${{ steps.pkg.outputs.zip }}" "${{ steps.pkg.outputs.zip }}.sha256" --clobber
+
+      - name: Render Scoop and winget manifests
+        shell: bash
+        run: |
+          url="https://github.com/${{ github.repository }}/releases/download/$TAG/${{ steps.pkg.outputs.zip }}"
+          python packaging/render-windows-manifests.py "$TAG" "$url" "${{ steps.pkg.outputs.sha256 }}" manifests
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-package-manifests
+          path: manifests/
+
+      - name: Submit to winget-pkgs
+        if: ${{ env.WINGET_TOKEN != '' }}
+        shell: pwsh
+        run: |
+          $version = "$env:TAG".TrimStart("v")
+          Invoke-WebRequest https://aka.ms/wingetcreate/latest -OutFile wingetcreate.exe
+          .\wingetcreate.exe submit --token $env:WINGET_TOKEN "manifests/winget/manifests/s/SorobanGuard/SorobanGuard/$version"

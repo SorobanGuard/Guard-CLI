@@ -34,6 +34,18 @@ enum Commands {
     Scan {
         /// Path to the contract crate or folder containing Rust sources (or use path from soroban-guard.toml)
         path: Option<PathBuf>,
+        /// Scan the crate described by this Cargo.toml (its library and binary sources only), like `cargo --manifest-path`
+        #[arg(long, value_name = "PATH", conflicts_with = "path")]
+        manifest_path: Option<PathBuf>,
+        /// With --manifest-path on a workspace: the member to scan (default: the manifest's own package, or every member that depends on soroban-sdk)
+        #[arg(long, short = 'p', value_name = "NAME", requires = "manifest_path")]
+        package: Option<String>,
+        /// Scan `cargo expand` output so macro-generated contract code is analysed (needs cargo-expand and a compiling crate)
+        #[arg(long, conflicts_with = "watch")]
+        expand: bool,
+        /// Diagnostic logging on stderr: off, error, warn, info, debug or trace (also SOROBAN_GUARD_LOG)
+        #[arg(long, value_name = "LEVEL")]
+        log_level: Option<String>,
         /// Print findings as JSON (`{ "summary": {...}, "findings": [...] }`)
         #[arg(long)]
         json: bool,
@@ -260,6 +272,10 @@ fn is_relevant_watch_path(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == "rs") && !is_ignored_path(path)
 }
 
+// Issues #1176 and #1177: crate selection and macro expansion for `scan`.
+mod expand;
+mod manifest;
+
 /// Emit a setup-time error in the correct format and exit with code 2.
 ///
 /// When `use_json` is true (i.e. `--json` was passed) the message is wrapped in
@@ -299,6 +315,10 @@ fn main() {
     match cli.command {
         Commands::Scan {
             path,
+            manifest_path,
+            package,
+            expand,
+            log_level,
             json,
             sarif,
             markdown,
@@ -317,6 +337,29 @@ fn main() {
             if no_color || std::env::var_os("NO_COLOR").is_some() {
                 colored::control::set_override(false);
             }
+            // Issue #1175: opt-in diagnostics on stderr, never on stdout.
+            if let Err(e) = soroban_guard_analyzer::diag::init(log_level.as_deref()) {
+                emit_setup_error(&e, json);
+            }
+            soroban_guard_analyzer::gdebug!("cli", "soroban-guard {}", env!("CARGO_PKG_VERSION"));
+            // Issue #1176: --manifest-path scans the crate's own source directories.
+            let mut include = include;
+            if package.is_some() && manifest_path.is_none() {
+                emit_setup_error("-p/--package needs --manifest-path <Cargo.toml>", json);
+            }
+            let path = match &manifest_path {
+                Some(m) => match manifest::resolve(m, package.as_deref()) {
+                    Ok(plan) => {
+                        if verbose {
+                            eprintln!("Scanning package(s): {}", plan.packages.join(", "));
+                        }
+                        include.extend(plan.includes);
+                        Some(plan.root)
+                    }
+                    Err(e) => emit_setup_error(&e, json),
+                },
+                None => path,
+            };
             // Resolve scan path: CLI argument takes precedence, then config, then error.
             // The current-directory config is only needed as a fallback for the scan
             // path itself, so it's only loaded when no path argument was given -
@@ -344,9 +387,59 @@ fn main() {
                 }
             };
 
+            // Issue #1177: --expand scans `cargo expand` output instead of the sources.
+            // Config is still discovered from the original scan path.
+            let scan_target = if expand {
+                let expanded =
+                    expand::manifest_for(manifest_path.as_deref(), &scan_path).and_then(|m| {
+                        let label = package
+                            .clone()
+                            .or_else(|| {
+                                m.canonicalize().ok().and_then(|c| {
+                                    c.parent()
+                                        .and_then(|d| d.file_name())
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                })
+                            })
+                            .unwrap_or_else(|| "crate".to_string());
+                        expand::expand(&m, package.as_deref(), &label)
+                    });
+                match expanded {
+                    Ok(p) => {
+                        if !quiet {
+                            eprintln!(
+                                "note: scanning macro-expanded source {}; line numbers refer to the expanded code",
+                                p.display()
+                            );
+                        }
+                        include.clear();
+                        p
+                    }
+                    Err(e) => emit_setup_error(&e, json),
+                }
+            } else {
+                scan_path.clone()
+            };
+
+            soroban_guard_analyzer::gdebug!(
+                "glob",
+                "scan {} with include {:?} exclude {:?}",
+                scan_target.display(),
+                include,
+                exclude
+            );
+
             // Load soroban-guard.toml, searching upward from the scan path.
             let cfg = match config::load(&scan_path) {
                 Ok((c, config_path)) => {
+                    soroban_guard_analyzer::gdebug!(
+                        "config",
+                        "{}",
+                        config_path
+                            .as_ref()
+                            .map(|p| format!("using {}", p.display()))
+                            .unwrap_or_else(|| "no soroban-guard.toml found".to_string())
+                    );
                     if verbose {
                         match &config_path {
                             Some(p) => eprintln!("Using config file {}", p.display()),
@@ -414,7 +507,7 @@ fn main() {
 
             // Build a ScanOptions struct to pass around cleanly.
             let opts = ScanOptions {
-                path: scan_path.clone(),
+                path: scan_target.clone(),
                 json,
                 sarif,
                 markdown,

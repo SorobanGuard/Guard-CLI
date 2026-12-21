@@ -15,6 +15,8 @@ use syn::spanned::Spanned;
 use thiserror::Error;
 use walkdir::WalkDir;
 
+pub mod diag;
+
 /// The source line range of one `#[contractimpl]` method, paired with its enclosing type's
 /// name — used to scope function-level suppressions to the specific `impl` block they were
 /// written above, instead of matching any same-named method anywhere in the file.
@@ -303,23 +305,6 @@ fn is_suppressed(finding: &Finding, suppressions: &Suppressions, fn_spans: &[FnS
     ))
 }
 
-/// The path relative to `root` shown in findings: the bare file name when `root`
-/// itself is a single file, otherwise the path stripped of the `root` prefix.
-/// Shared by every scan entry point so the copies of this logic can't drift (issue #630).
-fn file_label(path: &Path, root: &Path) -> String {
-    if root.is_file() {
-        path.file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string()
-    } else {
-        path.strip_prefix(root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .to_string()
-    }
-}
-
 /// Drop only findings that are identical in everything a reader would use to tell
 /// them apart. Keying on `(file, line, check_name)` alone collapsed distinct
 /// same-line findings from checks that legitimately report more than once per line
@@ -372,8 +357,6 @@ pub fn is_ignored_path(path: &Path) -> bool {
     path.components()
         .any(|c| matches!(c.as_os_str().to_str(), Some("target" | ".git")))
 }
-
-/// The path relative to `root` shown in findings: the bare file name when `root`
 
 /// Path used to sort a [`ScanError`] for deterministic multi-error reporting (#629).
 fn scan_error_path(err: &ScanError) -> PathBuf {
@@ -461,12 +444,23 @@ fn classify_rust_path(
         return Ok(PathVerdict::Reject);
     }
     if glob_hit(exclude_patterns, label, path) {
+        gdebug!(
+            "walk",
+            "skip {}: matches an --exclude glob",
+            label.display()
+        );
         return Ok(PathVerdict::Reject);
     }
     if !include_patterns.is_empty() && !glob_hit(include_patterns, label, path) {
+        gdebug!(
+            "walk",
+            "skip {}: matches no --include glob",
+            label.display()
+        );
         return Ok(PathVerdict::Reject);
     }
     if has_generated_file_header(path)? {
+        gdebug!("walk", "skip {}: generated-file header", label.display());
         return Ok(PathVerdict::GeneratedSkip);
     }
     Ok(PathVerdict::Scan)
@@ -572,9 +566,28 @@ fn run_checks_for_file(
 
     let mut findings: Vec<Finding> = Vec::new();
     let mut check_panics: Vec<ScanError> = Vec::new();
+    gdebug!(
+        "parse",
+        "{} parsed, running {} check(s)",
+        file_label,
+        checks.len()
+    );
     for check in checks {
         let check_name = check.name().to_string();
-        match catch_unwind(AssertUnwindSafe(|| check.run(&syn_file, &content))) {
+        let started = std::time::Instant::now();
+        let outcome = catch_unwind(AssertUnwindSafe(|| check.run(&syn_file, &content)));
+        gtrace!(
+            "check",
+            "{} on {}: {:?}{}",
+            check_name,
+            file_label,
+            started.elapsed(),
+            match &outcome {
+                Ok(hits) => format!(", {} raw finding(s)", hits.len()),
+                Err(_) => ", panicked".to_string(),
+            }
+        );
+        match outcome {
             Ok(mut hits) => {
                 for finding in &mut hits {
                     finding.file_path.clone_from(&file_label);
@@ -592,6 +605,13 @@ fn run_checks_for_file(
                 } else {
                     "panic payload was not a string".to_string()
                 };
+                gdebug!(
+                    "check",
+                    "{} panicked on {}: {}",
+                    check_name,
+                    file_label,
+                    message
+                );
                 check_panics.push(ScanError::CheckPanic {
                     check: check_name,
                     path: path.to_path_buf(),
@@ -700,25 +720,6 @@ pub fn scan_directory_with_checks(
         .collect();
 
     Ok((results, files_scanned, files_skipped, check_panics))
-}
-
-/// Report-friendly path: lossy UTF-8 with `/` separators on every platform.
-fn path_to_report_string(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace(std::path::MAIN_SEPARATOR, "/")
-}
-
-/// Label a finding's file relative to the scan root (or by file name when the
-/// root is itself a file).
-fn file_label(path: &Path, root: &Path) -> String {
-    if root.is_file() {
-        path.file_name()
-            .map(Path::new)
-            .map(path_to_report_string)
-            .unwrap_or_default()
-    } else {
-        path_to_report_string(path.strip_prefix(root).unwrap_or(path))
-    }
 }
 
 /// Report-friendly path: lossy UTF-8 with `/` separators on every platform.
