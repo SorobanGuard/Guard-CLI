@@ -20,6 +20,7 @@
 - [ ] Code builds (`cargo build --workspace`)
 - [ ] Tests pass (`cargo test --workspace`)
 - [ ] Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/) style
+- [ ] The PR title is `type(scope): subject` (types: feat, fix, docs, test, ci, chore, refactor, perf, build; optional scope: checks, cli, analyzer, docs, ci, deps)
 - [ ] Documentation is updated (if applicable)
 - [ ] Examples are updated or added (if applicable)
 - [ ] No panics introduced (errors are propagated, not panicked)
