@@ -5,7 +5,7 @@
 
 use rayon::prelude::*;
 use serde::Serialize;
-use soroban_guard_checks::util::contractimpl_functions_with_type_excluding_test;
+use soroban_guard_checks::util::{contractimpl_functions_with_type_excluding_test, impl_type_name};
 use soroban_guard_checks::{default_checks, Check, Finding};
 use std::collections::HashSet;
 use std::io::BufRead;
@@ -166,12 +166,33 @@ impl CheckPanicReport {
     }
 }
 
+#[derive(Debug, Clone)]
+struct BlockSuppression {
+    start_line: usize,
+    end_line: usize,
+    target: String,
+    checks: Vec<String>,
+    hidden_findings: usize,
+}
+
 #[derive(Default)]
 struct Suppressions {
     line_checks: HashSet<(usize, String)>,
     /// Keyed on `(impl_type, function_name, check_name)` so a suppression above one
     /// `#[contractimpl]` method doesn't also silence a same-named method on a different type.
     function_checks: HashSet<(String, String, String)>,
+    /// Suppressions attached to an `impl` or `mod { .. }` block, keyed by line range.
+    block_suppressions: Vec<BlockSuppression>,
+}
+
+/// A block-level suppression and how many findings it hid in one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockSuppressionReport {
+    pub target: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub checks: Vec<String>,
+    pub hidden_findings: usize,
 }
 
 fn has_generated_file_header(path: &Path) -> Result<bool, std::io::Error> {
@@ -225,14 +246,99 @@ fn next_substantive_line(lines: &[&str], from: usize) -> Option<usize> {
     })
 }
 
-fn parse_suppressions(source: &str, fn_spans: &[FnSpan]) -> Suppressions {
+#[derive(Debug, Clone)]
+struct BlockTarget {
+    start_line: usize,
+    end_line: usize,
+    target: String,
+}
+
+fn collect_block_targets(items: &[syn::Item], out: &mut Vec<BlockTarget>) {
+    for item in items {
+        match item {
+            syn::Item::Impl(item_impl) => {
+                let span = item.span();
+                let type_name = impl_type_name(item_impl);
+                let target = if type_name.is_empty() {
+                    "impl".to_string()
+                } else {
+                    format!("impl {type_name}")
+                };
+                out.push(BlockTarget {
+                    start_line: span.start().line,
+                    end_line: span.end().line,
+                    target,
+                });
+            }
+            syn::Item::Mod(item_mod) => {
+                if let Some((_, content)) = &item_mod.content {
+                    let span = item.span();
+                    out.push(BlockTarget {
+                        start_line: span.start().line,
+                        end_line: span.end().line,
+                        target: format!("mod {}", item_mod.ident),
+                    });
+                    collect_block_targets(content, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// True when only blank lines or `//` comments sit between the suppression
+/// comment and the block item (attributes and doc comments are part of the
+/// item's own span). This prevents a suppression inside an `impl` block from
+/// jumping ahead to a later `impl` block.
+fn is_immediately_before_block(
+    lines: &[&str],
+    comment_idx: usize,
+    target_start_line: usize,
+) -> bool {
+    if target_start_line <= comment_idx + 1 {
+        return false;
+    }
+    (comment_idx + 1..target_start_line - 1).all(|i| {
+        let t = lines.get(i).map(|l| l.trim_start()).unwrap_or("");
+        t.is_empty() || t.starts_with("//")
+    })
+}
+
+fn block_suppression_index(finding: &Finding, suppressions: &Suppressions) -> Option<usize> {
+    suppressions.block_suppressions.iter().position(|block| {
+        block.start_line <= finding.line
+            && finding.line <= block.end_line
+            && block
+                .checks
+                .iter()
+                .any(|check| check == &finding.check_name)
+    })
+}
+
+fn parse_suppressions(source: &str, file: &syn::File, fn_spans: &[FnSpan]) -> Suppressions {
     let lines: Vec<&str> = source.lines().collect();
     let mut suppressions = Suppressions::default();
+    let mut block_targets = Vec::new();
+    collect_block_targets(&file.items, &mut block_targets);
+    block_targets.sort_by_key(|block| block.start_line);
 
     for (idx, line) in lines.iter().enumerate() {
         let Some(checks) = parse_allow_checks(line) else {
             continue;
         };
+        let comment_line = idx + 1;
+        if let Some(block) = block_targets.iter().find(|b| b.start_line > comment_line) {
+            if is_immediately_before_block(&lines, idx, block.start_line) {
+                suppressions.block_suppressions.push(BlockSuppression {
+                    start_line: block.start_line,
+                    end_line: block.end_line,
+                    target: block.target.clone(),
+                    checks,
+                    hidden_findings: 0,
+                });
+                continue;
+            }
+        }
         let Some(target_idx) = next_substantive_line(&lines, idx + 1) else {
             continue;
         };
@@ -301,23 +407,6 @@ fn is_suppressed(finding: &Finding, suppressions: &Suppressions, fn_spans: &[FnS
         lookup_fn_name.to_string(),
         finding.check_name.clone(),
     ))
-}
-
-/// The path relative to `root` shown in findings: the bare file name when `root`
-/// itself is a single file, otherwise the path stripped of the `root` prefix.
-/// Shared by every scan entry point so the copies of this logic can't drift (issue #630).
-fn file_label(path: &Path, root: &Path) -> String {
-    if root.is_file() {
-        path.file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string()
-    } else {
-        path.strip_prefix(root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .to_string()
-    }
 }
 
 /// Drop only findings that are identical in everything a reader would use to tell
@@ -557,7 +646,7 @@ fn run_checks_for_file(
     path: &Path,
     root: &Path,
     checks: &[Box<dyn Check + Send + Sync>],
-) -> Result<(Vec<Finding>, Vec<ScanError>), ScanError> {
+) -> Result<(Vec<Finding>, Vec<ScanError>, Vec<BlockSuppressionReport>), ScanError> {
     let content = std::fs::read_to_string(path).map_err(|e| ScanError::IoRead {
         path: path.to_path_buf(),
         source: e,
@@ -568,7 +657,7 @@ fn run_checks_for_file(
     })?;
     let file_label = file_label(path, root);
     let fn_spans = build_fn_spans(&syn_file);
-    let suppressions = parse_suppressions(&content, &fn_spans);
+    let mut suppressions = parse_suppressions(&content, &syn_file, &fn_spans);
 
     let mut findings: Vec<Finding> = Vec::new();
     let mut check_panics: Vec<ScanError> = Vec::new();
@@ -579,10 +668,16 @@ fn run_checks_for_file(
                 for finding in &mut hits {
                     finding.file_path.clone_from(&file_label);
                 }
-                findings.extend(
-                    hits.into_iter()
-                        .filter(|finding| !is_suppressed(finding, &suppressions, &fn_spans)),
-                );
+                for finding in hits {
+                    if is_suppressed(&finding, &suppressions, &fn_spans) {
+                        continue;
+                    }
+                    if let Some(idx) = block_suppression_index(&finding, &suppressions) {
+                        suppressions.block_suppressions[idx].hidden_findings += 1;
+                        continue;
+                    }
+                    findings.push(finding);
+                }
             }
             Err(payload) => {
                 let message = if let Some(msg) = payload.downcast_ref::<&str>() {
@@ -604,7 +699,18 @@ fn run_checks_for_file(
     findings.sort_by_key(|f| f.line);
     suppress_redundant_division_finding(&mut findings);
     dedup_findings(&mut findings);
-    Ok((findings, check_panics))
+    let suppressed_blocks = suppressions
+        .block_suppressions
+        .into_iter()
+        .map(|block| BlockSuppressionReport {
+            target: block.target,
+            start_line: block.start_line,
+            end_line: block.end_line,
+            checks: block.checks,
+            hidden_findings: block.hidden_findings,
+        })
+        .collect();
+    Ok((findings, check_panics, suppressed_blocks))
 }
 
 /// Findings for a single source file.
@@ -612,6 +718,8 @@ fn run_checks_for_file(
 pub struct FileScanResult {
     pub file_path: String,
     pub findings: Vec<Finding>,
+    /// Block-level suppressions in this file with their hidden-finding counts.
+    pub suppressed_blocks: Vec<BlockSuppressionReport>,
 }
 
 /// Recursively scan `.rs` files under `root` and aggregate findings from every default check.
@@ -646,6 +754,7 @@ pub fn scan_directory(
             .collect(),
     )?
     .into_iter()
+    .map(|(findings, panics, _suppressed_blocks)| (findings, panics))
     .unzip();
 
     let mut findings: Vec<Finding> = collected.into_iter().flatten().collect();
@@ -679,12 +788,14 @@ pub fn scan_directory_with_checks(
     let per_file = paths
         .par_iter()
         .map(|path| {
-            let (findings, check_panics) = run_checks_for_file(path, &root, checks)?;
+            let (findings, check_panics, suppressed_blocks) =
+                run_checks_for_file(path, &root, checks)?;
             let file_label = file_label(path, &root);
             Ok((
                 FileScanResult {
                     file_path: file_label,
                     findings,
+                    suppressed_blocks,
                 },
                 check_panics,
             ))
@@ -700,25 +811,6 @@ pub fn scan_directory_with_checks(
         .collect();
 
     Ok((results, files_scanned, files_skipped, check_panics))
-}
-
-/// Report-friendly path: lossy UTF-8 with `/` separators on every platform.
-fn path_to_report_string(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace(std::path::MAIN_SEPARATOR, "/")
-}
-
-/// Label a finding's file relative to the scan root (or by file name when the
-/// root is itself a file).
-fn file_label(path: &Path, root: &Path) -> String {
-    if root.is_file() {
-        path.file_name()
-            .map(Path::new)
-            .map(path_to_report_string)
-            .unwrap_or_default()
-    } else {
-        path_to_report_string(path.strip_prefix(root).unwrap_or(path))
-    }
 }
 
 /// Report-friendly path: lossy UTF-8 with `/` separators on every platform.
@@ -801,6 +893,7 @@ pub fn scan_files(
             .collect(),
     )?
     .into_iter()
+    .map(|(findings, panics, _suppressed_blocks)| (findings, panics))
     .unzip();
 
     let mut findings: Vec<Finding> = collected.into_iter().flatten().collect();
@@ -1607,7 +1700,7 @@ impl C {
     fn suppressions_for(src: &str) -> Suppressions {
         let file = syn::parse_file(src).expect("fixture should parse");
         let fn_spans = build_fn_spans(&file);
-        parse_suppressions(src, &fn_spans)
+        parse_suppressions(src, &file, &fn_spans)
     }
 
     fn has_fn_suppression(s: &Suppressions, func: &str, check: &str) -> bool {
@@ -1679,6 +1772,141 @@ impl C {
         assert!(s.function_checks.is_empty());
     }
 
+    fn block_suppression_matches(s: &Suppressions, line: usize, check: &str) -> bool {
+        s.block_suppressions.iter().any(|block| {
+            block.start_line <= line
+                && line <= block.end_line
+                && block.checks.iter().any(|c| c == check)
+        })
+    }
+
+    #[test]
+    fn suppression_above_impl_block_covers_only_that_block() {
+        let src = "\
+// soroban-guard: allow(missing-event-emission)
+#[contractimpl]
+impl C {
+    pub fn a(env: Env) { let _ = env; }
+    pub fn b(env: Env) { let _ = env; }
+}
+
+#[contractimpl]
+impl C {
+    pub fn c(env: Env) { let _ = env; }
+}
+";
+        let s = suppressions_for(src);
+        assert_eq!(s.block_suppressions.len(), 1);
+        assert_eq!(s.block_suppressions[0].target, "impl C");
+        assert!(block_suppression_matches(&s, 4, "missing-event-emission"));
+        assert!(block_suppression_matches(&s, 5, "missing-event-emission"));
+        // A second impl block of the same type without the comment is not covered.
+        assert!(!block_suppression_matches(&s, 10, "missing-event-emission"));
+    }
+
+    #[test]
+    fn suppression_binds_to_block_across_doc_comment_and_multiline_attribute() {
+        let src = "\
+// soroban-guard: allow(missing-event-emission)
+/// Contract entrypoints.
+#[allow(
+    dead_code
+)]
+#[contractimpl]
+impl C {
+    pub fn a(env: Env) { let _ = env; }
+}
+";
+        let s = suppressions_for(src);
+        assert_eq!(s.block_suppressions.len(), 1);
+        assert_eq!(s.block_suppressions[0].target, "impl C");
+        assert!(block_suppression_matches(&s, 8, "missing-event-emission"));
+    }
+
+    #[test]
+    fn suppression_above_mod_block_covers_its_contents() {
+        let src = "\
+// soroban-guard: allow(unchecked-arithmetic)
+mod inner {
+    pub fn f() {
+        let _ = 1 + 2;
+    }
+}
+";
+        let s = suppressions_for(src);
+        assert_eq!(s.block_suppressions.len(), 1);
+        assert_eq!(s.block_suppressions[0].target, "mod inner");
+        assert!(block_suppression_matches(&s, 4, "unchecked-arithmetic"));
+    }
+
+    #[test]
+    fn method_suppression_inside_an_impl_block_stays_method_scoped() {
+        let src = "\
+#[contractimpl]
+impl C {
+    // soroban-guard: allow(missing-event-emission)
+    pub fn a(env: Env) { let _ = env; }
+}
+";
+        let s = suppressions_for(src);
+        assert!(has_fn_suppression(&s, "a", "missing-event-emission"));
+        assert!(s.block_suppressions.is_empty());
+    }
+
+    #[test]
+    fn block_suppression_reports_hidden_findings_and_leaves_other_impl_alone() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let root = std::env::temp_dir().join(format!(
+            "soroban-guard-block-suppress-e2e-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "\
+#[contractimpl]
+impl C {
+    pub fn first(env: Env, a: u128, b: u128) -> u128 {
+        let _ = env;
+        a / b
+    }
+}
+
+// soroban-guard: allow(unchecked-divisor)
+#[contractimpl]
+impl C {
+    pub fn second(env: Env, a: u128, b: u128) -> u128 {
+        let _ = env;
+        a / b
+    }
+}
+",
+        )
+        .unwrap();
+
+        let checks: Vec<Box<dyn soroban_guard_checks::Check + Send + Sync>> =
+            vec![Box::new(soroban_guard_checks::UncheckedDivisorCheck)];
+        let (results, _, _, _) = scan_directory_with_checks(&root, &[], &[], &checks).unwrap();
+
+        let findings: Vec<_> = results.iter().flat_map(|r| r.findings.iter()).collect();
+        assert_eq!(findings.len(), 1, "only the first impl should report");
+        assert_eq!(findings[0].line, 5);
+
+        let reports = &results[0].suppressed_blocks;
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].target, "impl C");
+        assert_eq!(reports[0].checks, vec!["unchecked-divisor"]);
+        assert_eq!(reports[0].hidden_findings, 1);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn fn_in_a_string_literal_registers_no_function_suppression() {
         let src = "\
@@ -1736,7 +1964,7 @@ impl C {
 ";
         let file = syn::parse_file(src).expect("fixture should parse");
         let fn_spans = build_fn_spans(&file);
-        let suppressions = parse_suppressions(src, &fn_spans);
+        let suppressions = parse_suppressions(src, &file, &fn_spans);
 
         // Simulate an unchecked-divisor finding with an empty function_name,
         // as some checks emit.
