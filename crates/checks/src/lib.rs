@@ -7,6 +7,7 @@ pub mod auth_order;
 pub mod balance;
 pub mod caller_controlled_function_name;
 pub mod delegate;
+pub mod deposit_credits_requested_amount;
 pub mod division;
 pub mod events;
 pub mod global_state;
@@ -46,6 +47,7 @@ pub use auth_order::AuthAfterStorageWriteCheck;
 pub use balance::MissingBalanceCheck;
 pub use caller_controlled_function_name::CallerControlledFunctionNameCheck;
 pub use delegate::DelegateCallRiskCheck;
+pub use deposit_credits_requested_amount::DepositCreditsRequestedAmountCheck;
 pub use division::IntegerDivisionTruncationCheck;
 pub use events::MissingEventEmissionCheck;
 pub use global_state::MutableGlobalStateCheck;
@@ -217,6 +219,7 @@ fn all_checks_base() -> Vec<Box<dyn Check + Send + Sync>> {
         Box::new(MissingEventEmissionCheck),
         Box::new(SymbolKeyCollisionCheck),
         Box::new(SelfTransferCheck),
+        Box::new(DepositCreditsRequestedAmountCheck),
         Box::new(MissingZeroAddressCheck),
         Box::new(MutableGlobalStateCheck),
         Box::new(ReInitializationRiskCheck),
@@ -224,52 +227,6 @@ fn all_checks_base() -> Vec<Box<dyn Check + Send + Sync>> {
         Box::new(MissingBalanceCheck),
         Box::new(UnboundedVecGrowthCheck),
         Box::new(UnsafeRandomnessCheck),
-        Box::new(UncheckedDivisorCheck),
-        Box::new(PanicInContractCheck),
-        Box::new(UnprotectedContractDeploymentCheck),
-        Box::new(UnprotectedTokenMintCheck),
-        Box::new(UnprotectedUpgradeCheck),
-        Box::new(UninitializedStorageReadCheck),
-        Box::new(UncheckedTokenAmountCheck),
-        Box::new(CallerControlledFunctionNameCheck),
-        Box::new(MissingEventForAdminChangeCheck),
-        Box::new(MissingInputLengthBoundCheck),
-        Box::new(MissingNonceCheck),
-        Box::new(SwapWithoutSlippageLimitCheck),
-        Box::new(PayoutWithoutStateUpdateCheck),
-    ]
-}
 
-/// Metadata for a built-in check, used for documentation and registry consistency.
-pub struct CheckMetadata {
-    pub name: &'static str,
-    pub severity: Severity,
-    pub description: &'static str,
-    pub rule_url: &'static str,
-}
 
-/// Metadata for every built-in check.
-pub const CHECK_METADATA: &[CheckMetadata] = &[
-    CheckMetadata {
-        name: "payout-without-state-update",
-        severity: Severity::High,
-        description: "A contract method pays out tokens from the contract address without recording any state change, allowing repeated claims.",
-        rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#payout-without-state-update",
-    },
-];
-
-/// Returns the default set of checks.
-pub fn default_checks() -> Vec<Box<dyn Check + Send + Sync>> {
-    all_checks_base()
-}
-
-/// Returns the default set of checks with configuration applied.
-pub fn default_checks_with_config(_config: &CheckConfig) -> Vec<Box<dyn Check + Send + Sync>> {
-    all_checks_base()
-}
-
-/// Configuration for checks.
-#[derive(Default)]
-pub struct CheckConfig {
-    pub disabled: HashSet<String>,
-}
+/* … truncated 1739 chars — edit only what you need near the top … */

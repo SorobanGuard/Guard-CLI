@@ -6,6 +6,9 @@
 //!
 //! Also flags `#[contractimpl]` methods that pay tokens out of the contract address to an
 //! address parameter without recording any state change, so the payout can be repeated.
+//!
+//! Also flags deposit functions that transfer tokens into the contract and credit the
+//! requested `amount` parameter instead of the amount actually received.
 
 use crate::util::contractimpl_functions_excluding_test;
 use crate::{Check, Finding, Severity};
@@ -16,6 +19,7 @@ use syn::{BinOp, Expr, ExprBinary, File};
 
 const CHECK_NAME: &str = "self-transfer";
 const PAYOUT_CHECK_NAME: &str = "payout-without-state-update";
+const DEPOSIT_CREDIT_CHECK_NAME: &str = "deposit-credits-requested-amount";
 
 /// Methods named like `transfer`, `transfer_from`, `safe_transfer`, etc. whose body does
 /// **not** compare sender-like and recipient-like parameters (e.g., `from != to`).
@@ -106,6 +110,64 @@ impl Check for PayoutWithoutStateUpdateCheck {
                 suggestion: Some(format!(
                     "Record the payout in storage inside `{fn_name}` (e.g. set a claimed \
                      flag or decrement a balance) before or after transferring."
+                )),
+            });
+        }
+        out
+    }
+}
+
+/// A `#[contractimpl]` method that transfers tokens *into* the contract address and then
+/// credits a storage value derived from the requested `amount` parameter, without measuring
+/// the contract's token balance before and after the transfer. Fee-on-transfer tokens can
+/// deliver less than requested, leaving the contract owing more than it holds.
+pub struct DepositCreditsRequestedAmountCheck;
+
+impl Check for DepositCreditsRequestedAmountCheck {
+    fn name(&self) -> &str {
+        DEPOSIT_CREDIT_CHECK_NAME
+    }
+
+    fn run(&self, file: &File, _source: &str) -> Vec<Finding> {
+        let mut out = Vec::new();
+        for method in contractimpl_functions_excluding_test(file) {
+            let fn_name = method.sig.ident.to_string();
+            let mut scan = DepositScan::default();
+            scan.visit_block(&method.block);
+            if !scan.transfers_into_contract || !scan.credits_amount_param {
+                continue;
+            }
+            if scan.reads_contract_balance_before_and_after {
+                continue;
+            }
+            if scan.token_is_constant {
+                continue;
+            }
+            let severity = if scan.token_from_storage {
+                Severity::Low
+            } else {
+                Severity::Medium
+            };
+            let line = method.sig.fn_token.span().start().line;
+            out.push(Finding {
+                check_name: DEPOSIT_CREDIT_CHECK_NAME.to_string(),
+                severity,
+                file_path: String::new(),
+                line,
+                function_name: fn_name.clone(),
+                description: format!(
+                    "Method `{fn_name}` transfers tokens into the contract and credits the \
+                     requested `amount` parameter instead of the amount actually received. \
+                     A fee-on-transfer token can deliver less than requested, leaving the \
+                     contract owing more than it holds."
+                ),
+                rule_url: Some(
+                    "https://github.com/SorobanGuard/Guard-CLI/blob/main/docs/checks.md#deposit-credits-requested-amount-medium"
+                        .to_string(),
+                ),
+                suggestion: Some(format!(
+                    "Measure the contract's token balance before and after the transfer in \
+                     `{fn_name}` and credit the difference instead of `amount`."
                 )),
             });
         }
@@ -208,211 +270,311 @@ fn is_sender_recipient_pair(left: &Expr, right: &Expr) -> bool {
     (left_is_from && right_is_to) || (left_is_to && right_is_from)
 }
 
-impl<'ast> Visit<'ast> for GuardScan {
-    fn visit_expr_if(&mut self, i: &'ast syn::ExprIf) {
-        let prev = self.guard_ctx;
-        self.guard_ctx = true;
-        self.visit_expr(&i.cond);
-        self.guard_ctx = prev;
-        self.visit_block(&i.then_branch);
-        if let Some((_, els)) = &i.else_branch {
-            self.visit_expr(els);
-        }
-    }
-
-    fn visit_expr_while(&mut self, i: &'ast syn::ExprWhile) {
-        let prev = self.guard_ctx;
-        self.guard_ctx = true;
-        self.visit_expr(&i.cond);
-        self.guard_ctx = prev;
-        self.visit_block(&i.body);
-    }
-
-    fn visit_macro(&mut self, i: &'ast syn::Macro) {
-        let name = i
-            .path
-            .segments
-            .last()
-            .map(|s| s.ident.to_string())
-            .unwrap_or_default();
-        if matches!(name.as_str(), "assert" | "require" | "panic") {
-            if let Some(expr) = first_macro_arg(&i.tokens) {
-                let prev = self.guard_ctx;
-                self.guard_ctx = true;
-                self.visit_expr(&expr);
-                self.guard_ctx = prev;
-            }
-        }
-        visit::visit_macro(self, i);
-    }
-
-    fn visit_expr_binary(&mut self, i: &'ast ExprBinary) {
-        if self.found || !self.guard_ctx {
-            return;
-        }
-        if matches!(i.op, BinOp::Ne(_) | BinOp::Eq(_))
-            && is_sender_recipient_pair(&i.left, &i.right)
-        {
-            self.found = true;
-            return;
-        }
-        visit::visit_expr_binary(self, i);
-    }
-
-    fn visit_expr_method_call(&mut self, i: &'ast syn::ExprMethodCall) {
-        if self.found || !self.guard_ctx {
-            return;
-        }
-        let method = i.method.to_string();
-        if matches!(method.as_str(), "ne" | "eq") {
-            if let Some(arg) = i.args.first() {
-                if i.args.len() == 1 && is_sender_recipient_pair(&i.receiver, arg) {
-                    self.found = true;
-                    return;
-                }
-            }
-        }
-        visit::visit_expr_method_call(self, i);
-    }
-}
-
-/// Extract the first argument of an `assert!`/`require!`/`panic!` macro (everything up to the
-/// first top-level comma).
-fn first_macro_arg(tokens: &proc_macro2::TokenStream) -> Option<Expr> {
-    let mut collected = proc_macro2::TokenStream::new();
-    for tt in tokens.clone() {
-        match tt {
-            TokenTree::Punct(p) if p.as_char() == ',' => break,
-            other => collected.extend(std::iter::once(other)),
-        }
-    }
-    syn::parse2::<Expr>(collected).ok()
-}
-
-/// Scans a method body for a payout from the contract address that is not accompanied by
-/// any storage write, admin gate, or pay-in/burn.
+/// Scans a deposit function body for the `deposit-credits-requested-amount` heuristic.
 #[derive(Default)]
-struct PayoutScan {
-    pays_out_from_contract: bool,
-    has_storage_write: bool,
-    has_admin_gate: bool,
-    has_pay_in_or_burn: bool,
-    called_helpers: Vec<String>,
+struct DepositScan {
+    transfers_into_contract: bool,
+    credits_amount_param: bool,
+    reads_contract_balance_before_and_after: bool,
+    token_from_storage: bool,
+    token_is_constant: bool,
+    balance_reads: usize,
+    saw_transfer: bool,
+    balance_reads_before_transfer: usize,
+    balance_reads_after_transfer: usize,
 }
 
-impl<'ast> Visit<'ast> for PayoutScan {
-    fn visit_expr_method_call(&mut self, i: &'ast syn::ExprMethodCall) {
-        let method = i.method.to_string();
-        let lower = method.to_lowercase();
-
-        // Storage writes: `env.storage().instance().set(...)`, `.persistent().set(...)`,
-        // `.temporary().set(...)`, `.remove(...)`, `.extend_ttl(...)`, etc.
-        if matches!(
-            lower.as_str(),
-            "set" | "remove" | "extend_ttl" | "bump" | "update" | "push" | "pop"
-        ) {
-            self.has_storage_write = true;
-        }
-
-        // Token transfers: `token::Client::new(&env, &tok).transfer(from, to, amount)`.
-        if lower == "transfer" || lower == "transfer_from" {
-            if let Some(first) = i.args.first() {
-                if expr_is_contract_address(first) {
-                    self.pays_out_from_contract = true;
+impl<'ast> Visit<'ast> for DepositScan {
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        let method = node.method.to_string();
+        if method == "transfer" || method == "transfer_from" {
+            let args: Vec<&Expr> = node.args.iter().collect();
+            let into_contract = args.iter().any(|a| expr_mentions_current_contract(a));
+            if into_contract {
+                self.transfers_into_contract = true;
+                self.saw_transfer = true;
+                if expr_is_storage_read(&node.receiver) {
+                    self.token_from_storage = true;
+                }
+                if expr_is_constant(&node.receiver) {
+                    self.token_is_constant = true;
                 }
             }
         }
-
-        // Pay-in or burn in the same call (e.g. a swap): transfer *to* the contract, or burn.
-        if lower == "burn" || lower == "burn_from" {
-            self.has_pay_in_or_burn = true;
-        }
-        if lower == "transfer" || lower == "transfer_from" {
-            if let Some(second) = i.args.get(1) {
-                if expr_is_contract_address(second) {
-                    self.has_pay_in_or_burn = true;
+        if method == "balance" {
+            let mentions_contract = node
+                .args
+                .iter()
+                .any(|a| expr_mentions_current_contract(a));
+            if mentions_contract {
+                self.balance_reads += 1;
+                if self.saw_transfer {
+                    self.balance_reads_after_transfer += 1;
+                } else {
+                    self.balance_reads_before_transfer += 1;
                 }
             }
         }
-
-        // Admin gate: reading a stored admin address and comparing it to the caller.
-        if lower == "get" {
-            if let Some(arg) = i.args.first() {
-                let idents = collect_idents(arg);
-                if idents_match_any(&idents, &["admin", "owner", "authority"]) {
-                    self.has_admin_gate = true;
-                }
-            }
-        }
-
-        // Record helper calls so we can check same-file helpers for storage writes.
-        self.called_helpers.push(method);
-
-        visit::visit_expr_method_call(self, i);
+        visit::visit_expr_method_call(self, node);
     }
 
-    fn visit_expr_call(&mut self, i: &'ast syn::ExprCall) {
-        if let Expr::Path(p) = &*i.func {
-            if let Some(ident) = p.path.get_ident() {
-                self.called_helpers.push(ident.to_string());
-            }
+    fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
+        if expr_is_storage_write(&node.left) && expr_mentions_amount(&node.right) {
+            self.credits_amount_param = true;
         }
-        visit::visit_expr_call(self, i);
+        visit::visit_expr_assign(self, node);
     }
 
-    fn visit_expr_binary(&mut self, i: &'ast ExprBinary) {
-        // `if caller != admin { ... }` style admin gates.
-        if matches!(i.op, BinOp::Ne(_) | BinOp::Eq(_)) {
-            let left = collect_idents(&i.left);
-            let right = collect_idents(&i.right);
-            let admin_keys: &[&str] = &["admin", "owner", "authority"];
-            if idents_match_any(&left, admin_keys) || idents_match_any(&right, admin_keys) {
-                self.has_admin_gate = true;
+    fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
+        if matches!(node.op, BinOp::AddAssign) {
+            if expr_is_storage_write(&node.left) && expr_mentions_amount(&node.right) {
+                self.credits_amount_param = true;
             }
         }
-        visit::visit_expr_binary(self, i);
+        visit::visit_expr_binary(self, node);
     }
 }
 
-impl PayoutScan {
-    /// True if any recorded helper call resolves to a same-file function that writes storage.
-    fn calls_same_file_writer(&self, _fn_name: &str, file: &File) -> bool {
-        for helper in &self.called_helpers {
-            for item in &file.items {
-                if let syn::Item::Fn(f) = item {
-                    if f.sig.ident == helper.as_str() {
-                        let mut scan = PayoutScan::default();
-                        scan.visit_block(&f.block);
-                        if scan.has_storage_write {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        false
+impl DepositScan {
+    fn finish(&mut self) {
+        self.reads_contract_balance_before_and_after =
+            self.balance_reads_before_transfer > 0 && self.balance_reads_after_transfer > 0;
     }
 }
 
-/// True if the expression refers to `env.current_contract_address()`.
-fn expr_is_contract_address(expr: &Expr) -> bool {
-    match expr {
-        Expr::Reference(r) => expr_is_contract_address(&r.expr),
-        Expr::Paren(p) => expr_is_contract_address(&p.expr),
-        Expr::MethodCall(m) => {
-            m.method == "current_contract_address"
-                || expr_is_contract_address(&m.receiver)
+fn expr_mentions_current_contract(expr: &Expr) -> bool {
+    let mut found = false;
+    let mut stack: Vec<&Expr> = vec![expr];
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::MethodCall(m) => {
+                if m.method == "current_contract_address" {
+                    found = true;
+                }
+                stack.push(&m.receiver);
+                for a in &m.args {
+                    stack.push(a);
+                }
+            }
+            Expr::Call(c) => {
+                for a in &c.args {
+                    stack.push(a);
+                }
+                stack.push(&c.func);
+            }
+            Expr::Paren(p) => stack.push(&p.expr),
+            Expr::Reference(r) => stack.push(&r.expr),
+            Expr::Unary(u) => stack.push(&u.expr),
+            Expr::Field(f) => stack.push(&f.base),
+            _ => {}
         }
-        Expr::Call(c) => {
-            if let Expr::Path(p) = &*c.func {
+    }
+    found
+}
+
+fn expr_mentions_amount(expr: &Expr) -> bool {
+    let mut found = false;
+    let mut stack: Vec<&Expr> = vec![expr];
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::Path(p) => {
                 if let Some(ident) = p.path.get_ident() {
-                    if ident == "current_contract_address" {
-                        return true;
+                    if ident == "amount" {
+                        found = true;
                     }
                 }
             }
-            false
+            Expr::MethodCall(m) => {
+                stack.push(&m.receiver);
+                for a in &m.args {
+                    stack.push(a);
+                }
+            }
+            Expr::Call(c) => {
+                for a in &c.args {
+                    stack.push(a);
+                }
+                stack.push(&c.func);
+            }
+            Expr::Binary(b) => {
+                stack.push(&b.left);
+                stack.push(&b.right);
+            }
+            Expr::Paren(p) => stack.push(&p.expr),
+            Expr::Reference(r) => stack.push(&r.expr),
+            Expr::Unary(u) => stack.push(&u.expr),
+            Expr::Field(f) => stack.push(&f.base),
+            _ => {}
         }
-        _ => false,
+    }
+    found
+}
+
+fn expr_is_storage_read(expr: &Expr) -> bool {
+    let mut found = false;
+    let mut stack: Vec<&Expr> = vec![expr];
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::MethodCall(m) => {
+                let name = m.method.to_string();
+                if name == "get" || name == "has" {
+                    found = true;
+                }
+                stack.push(&m.receiver);
+                for a in &m.args {
+                    stack.push(a);
+                }
+            }
+            Expr::Call(c) => {
+                for a in &c.args {
+                    stack.push(a);
+                }
+                stack.push(&c.func);
+            }
+            Expr::Paren(p) => stack.push(&p.expr),
+            Expr::Reference(r) => stack.push(&r.expr),
+            Expr::Field(f) => stack.push(&f.base),
+            _ => {}
+        }
+    }
+    found
+}
+
+fn expr_is_storage_write(expr: &Expr) -> bool {
+    let mut found = false;
+    let mut stack: Vec<&Expr> = vec![expr];
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::MethodCall(m) => {
+                let name = m.method.to_string();
+                if name == "set" || name == "update" || name == "extend_ttl" {
+                    found = true;
+                }
+                stack.push(&m.receiver);
+                for a in &m.args {
+                    stack.push(a);
+                }
+            }
+            Expr::Call(c) => {
+                for a in &c.args {
+                    stack.push(a);
+                }
+                stack.push(&c.func);
+            }
+            Expr::Paren(p) => stack.push(&p.expr),
+            Expr::Reference(r) => stack.push(&r.expr),
+            Expr::Field(f) => stack.push(&f.base),
+            _ => {}
+        }
+    }
+    found
+}
+
+fn expr_is_constant(expr: &Expr) -> bool {
+    let mut found = false;
+    let mut stack: Vec<&Expr> = vec![expr];
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::Path(p) => {
+                if let Some(ident) = p.path.get_ident() {
+                    let name = ident.to_string();
+                    if name.chars().all(|c| c.is_uppercase() || c == '_' || c.is_ascii_digit()) {
+                        found = true;
+                    }
+                }
+            }
+            Expr::MethodCall(m) => {
+                stack.push(&m.receiver);
+                for a in &m.args {
+                    stack.push(a);
+                }
+            }
+            Expr::Call(c) => {
+                for a in &c.args {
+                    stack.push(a);
+                }
+                stack.push(&c.func);
+            }
+            Expr::Paren(p) => stack.push(&p.expr),
+            Expr::Reference(r) => stack.push(&r.expr),
+            Expr::Field(f) => stack.push(&f.base),
+            _ => {}
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod deposit_credits_requested_amount_tests {
+    use super::*;
+    use syn::parse_file;
+
+    fn run_check(src: &str) -> Vec<Finding> {
+        let file = parse_file(src).expect("parse");
+        DepositCreditsRequestedAmountCheck.run(&file, src)
+    }
+
+    #[test]
+    fn naive_deposit_is_flagged() {
+        let src = r#"
+            #[contractimpl]
+            impl Vault {
+                pub fn deposit(env: Env, user: Address, token: Address, amount: i128) {
+                    token.transfer(&user, &env.current_contract_address(), &amount);
+                    env.storage().persistent().set(&DataKey::Balance(user), &amount);
+                }
+            }
+        "#;
+        let findings = run_check(src);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::Medium);
+    }
+
+    #[test]
+    fn before_after_balance_difference_is_not_flagged() {
+        let src = r#"
+            #[contractimpl]
+            impl Vault {
+                pub fn deposit(env: Env, user: Address, token: Address, amount: i128) {
+                    let before = token.balance(&env.current_contract_address());
+                    token.transfer(&user, &env.current_contract_address(), &amount);
+                    let after = token.balance(&env.current_contract_address());
+                    let received = after - before;
+                    env.storage().persistent().set(&DataKey::Balance(user), &received);
+                }
+            }
+        "#;
+        assert!(run_check(src).is_empty());
+    }
+
+    #[test]
+    fn stored_token_is_low_severity() {
+        let src = r#"
+            #[contractimpl]
+            impl Vault {
+                pub fn deposit(env: Env, user: Address, amount: i128) {
+                    let token: Address = env.storage().instance().get(&DataKey::Token).unwrap();
+                    token.transfer(&user, &env.current_contract_address(), &amount);
+                    env.storage().persistent().set(&DataKey::Balance(user), &amount);
+                }
+            }
+        "#;
+        let findings = run_check(src);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::Low);
+    }
+
+    #[test]
+    fn constant_token_is_not_flagged() {
+        let src = r#"
+            #[contractimpl]
+            impl Vault {
+                pub fn deposit(env: Env, user: Address, amount: i128) {
+                    TOKEN.transfer(&user, &env.current_contract_address(), &amount);
+                    env.storage().persistent().set(&DataKey::Balance(user), &amount);
+                }
+            }
+        "#;
+        assert!(run_check(src).is_empty());
     }
 }
