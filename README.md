@@ -352,3 +352,8 @@ See `docs/checks.md` for implemented rules, `docs/json-schema.md` for the `--jso
 ## License
 
 MIT OR Apache-2.0 — see [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).
+
+## Handsoff notes
+
+<!-- handsoff-issue-1253 -->
+- #1253: cli: add `soroban-guard triage`, an interactive walk through findings to fix, suppress or skip
