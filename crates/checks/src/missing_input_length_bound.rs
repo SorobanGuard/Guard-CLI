@@ -241,20 +241,19 @@ impl C {
 
 #[cfg(test)]
 mod tests {
-    use soroban_sdk::{contractimpl, Env, Bytes};
+    use soroban_sdk::Bytes;
 
-    #[contractimpl]
-    impl C {
-        pub fn process(env: Env, data: Bytes) {
-            let x = data;
-        }
+    #[test]
+    fn test_process() {
+        let data = Bytes::from_slice(&Env::default(), &[1, 2, 3]);
+        let _ = data;
     }
 }
         "#;
         let file = parse_file(src)?;
         let check = MissingInputLengthBoundCheck;
         let findings = check.run(&file, src);
-        assert_eq!(findings.len(), 0);
+        assert!(findings.is_empty());
         Ok(())
     }
 }

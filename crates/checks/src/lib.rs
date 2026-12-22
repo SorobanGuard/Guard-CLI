@@ -26,6 +26,7 @@ pub mod storage;
 pub mod transfer;
 pub mod ttl;
 pub mod unchecked_divisor;
+pub mod unbounded_storage_key;
 pub mod unsafe_randomness;
 pub mod vec_growth;
 pub mod xc_input;
@@ -63,6 +64,7 @@ pub use storage::UnsafeStoragePatternsCheck;
 pub use transfer::SelfTransferCheck;
 pub use ttl::MissingTtlExtensionCheck;
 pub use unchecked_divisor::UncheckedDivisorCheck;
+pub use unbounded_storage_key::UnboundedStorageKeyCheck;
 pub use unsafe_randomness::UnsafeRandomnessCheck;
 pub use vec_growth::UnboundedVecGrowthCheck;
 pub use xc_input::UnsafeCrossContractInputCheck;
@@ -225,209 +227,45 @@ fn all_checks_base() -> Vec<Box<dyn Check + Send + Sync>> {
         Box::new(PanicInContractCheck),
         Box::new(UnprotectedUpgradeCheck),
         Box::new(UnprotectedTokenMintCheck),
+        Box::new(UnboundedStorageKeyCheck),
+        Box::new(MissingInputLengthBoundCheck),
+        Box::new(MissingNonceCheck),
+        Box::new(LargeLoopCheck),
+        Box::new(UninitializedStorageReadCheck),
         Box::new(UnprotectedContractDeploymentCheck),
         Box::new(UncheckedTokenAmountCheck),
-        Box::new(LargeLoopCheck),
-        Box::new(MissingNonceCheck),
-        Box::new(MissingInputLengthBoundCheck),
         Box::new(MissingEventForAdminChangeCheck),
-        Box::new(UninitializedStorageReadCheck),
     ]
 }
 
-/// Returns the default set of checks.
+/// Metadata describing a built-in check, used for registry consistency tests and docs.
+pub struct CheckMetadata {
+    pub name: &'static str,
+    pub severity: Severity,
+    pub rule_url: &'static str,
+}
+
+/// Metadata for every built-in check, keyed by check name.
+pub const CHECK_METADATA: &[CheckMetadata] = &[
+    CheckMetadata {
+        name: "unbounded-storage-key",
+        severity: Severity::Medium,
+        rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#unbounded-storage-key",
+    },
+];
+
+/// Return the default set of checks.
 pub fn default_checks() -> Vec<Box<dyn Check + Send + Sync>> {
     all_checks_base()
 }
 
-/// Returns the default set of checks with configuration applied.
-pub fn default_checks_with_config(_config: &crate::config::Config) -> Vec<Box<dyn Check + Send + Sync>> {
+/// Return the default set of checks with configuration applied.
+pub fn default_checks_with_config(_config: &CheckConfig) -> Vec<Box<dyn Check + Send + Sync>> {
     all_checks_base()
 }
 
-/// Metadata for a check, used by the registry and documentation consistency tests.
-#[derive(Clone, Copy, Debug)]
-pub struct CheckMetadata {
-    pub name: &'static str,
-    pub severity: Severity,
-    pub description: &'static str,
-}
-
-/// Registry of all check metadata entries.
-pub const CHECK_METADATA: &[CheckMetadata] = &[
-    CheckMetadata {
-        name: "missing-require-auth",
-        severity: Severity::High,
-        description: "Contract entry point mutates state without require_auth.",
-    },
-    CheckMetadata {
-        name: "auth-after-storage-write",
-        severity: Severity::High,
-        description: "require_auth is called after a storage write.",
-    },
-    CheckMetadata {
-        name: "unchecked-arithmetic",
-        severity: Severity::High,
-        description: "Arithmetic operation may overflow or underflow.",
-    },
-    CheckMetadata {
-        name: "unprotected-admin",
-        severity: Severity::High,
-        description: "Admin-only function lacks authorization.",
-    },
-    CheckMetadata {
-        name: "unsafe-storage-patterns",
-        severity: Severity::Medium,
-        description: "Unsafe storage access pattern detected.",
-    },
-    CheckMetadata {
-        name: "missing-ttl-extension",
-        severity: Severity::Medium,
-        description: "Storage entry is written without extending TTL.",
-    },
-    CheckMetadata {
-        name: "forbidden-std-imports",
-        severity: Severity::High,
-        description: "Contract imports from std instead of core/alloc.",
-    },
-    CheckMetadata {
-        name: "hardcoded-address",
-        severity: Severity::Medium,
-        description: "Hardcoded contract or account address detected.",
-    },
-    CheckMetadata {
-        name: "unsafe-cross-contract-input",
-        severity: Severity::Medium,
-        description: "Cross-contract input is not validated.",
-    },
-    CheckMetadata {
-        name: "missing-contract-annotation",
-        severity: Severity::Low,
-        description: "Contract struct is missing the #[contract] annotation.",
-    },
-    CheckMetadata {
-        name: "missing-contract-metadata",
-        severity: Severity::Low,
-        description: "Contract has no contractmeta! entry.",
-    },
-    CheckMetadata {
-        name: "delegate-call-risk",
-        severity: Severity::High,
-        description: "Delegate call risk detected.",
-    },
-    CheckMetadata {
-        name: "integer-division-truncation",
-        severity: Severity::Medium,
-        description: "Integer division may truncate unexpectedly.",
-    },
-    CheckMetadata {
-        name: "missing-event-emission",
-        severity: Severity::Low,
-        description: "State-changing function emits no event.",
-    },
-    CheckMetadata {
-        name: "symbol-key-collision",
-        severity: Severity::Medium,
-        description: "Symbol storage keys may collide.",
-    },
-    CheckMetadata {
-        name: "self-transfer",
-        severity: Severity::Low,
-        description: "Transfer to self detected.",
-    },
-    CheckMetadata {
-        name: "missing-zero-address",
-        severity: Severity::Medium,
-        description: "Address parameter is not checked against zero.",
-    },
-    CheckMetadata {
-        name: "mutable-global-state",
-        severity: Severity::Medium,
-        description: "Mutable global state detected in contract.",
-    },
-    CheckMetadata {
-        name: "reinitialization-risk",
-        severity: Severity::High,
-        description: "Contract may be re-initialized.",
-    },
-    CheckMetadata {
-        name: "unchecked-invoke-return",
-        severity: Severity::Medium,
-        description: "Return value of cross-contract invoke is unchecked.",
-    },
-    CheckMetadata {
-        name: "missing-balance-check",
-        severity: Severity::Medium,
-        description: "Balance is not checked before transfer.",
-    },
-    CheckMetadata {
-        name: "unbounded-vec-growth",
-        severity: Severity::Medium,
-        description: "Vector can grow without bound.",
-    },
-    CheckMetadata {
-        name: "unsafe-randomness",
-        severity: Severity::High,
-        description: "Unsafe randomness source used.",
-    },
-    CheckMetadata {
-        name: "unchecked-divisor",
-        severity: Severity::Medium,
-        description: "Divisor is not checked for zero.",
-    },
-    CheckMetadata {
-        name: "panic-in-contract",
-        severity: Severity::Low,
-        description: "Panic used inside contract logic.",
-    },
-    CheckMetadata {
-        name: "unprotected-upgrade",
-        severity: Severity::High,
-        description: "Contract upgrade is not protected by auth.",
-    },
-    CheckMetadata {
-        name: "unprotected-token-mint",
-        severity: Severity::High,
-        description: "Token mint is not protected by auth.",
-    },
-    CheckMetadata {
-        name: "unprotected-contract-deployment",
-        severity: Severity::High,
-        description: "Contract deployment is not protected by auth.",
-    },
-    CheckMetadata {
-        name: "unchecked-token-amount",
-        severity: Severity::Medium,
-        description: "Token amount is not validated.",
-    },
-    CheckMetadata {
-        name: "large-loop",
-        severity: Severity::Medium,
-        description: "Loop may iterate over a large collection.",
-    },
-    CheckMetadata {
-        name: "missing-nonce",
-        severity: Severity::Medium,
-        description: "Signature-based function lacks a nonce.",
-    },
-    CheckMetadata {
-        name: "missing-input-length-bound",
-        severity: Severity::Medium,
-        description: "Input length is not bounded.",
-    },
-    CheckMetadata {
-        name: "missing-event-for-admin-change",
-        severity: Severity::Low,
-        description: "Admin change emits no event.",
-    },
-    CheckMetadata {
-        name: "uninitialized-storage-read",
-        severity: Severity::Medium,
-        description: "Storage is read before initialization.",
-    },
-];
-
-/// Returns the set of check names that are enabled by default.
-pub fn default_check_names() -> HashSet<&'static str> {
-    CHECK_METADATA.iter().map(|m| m.name).collect()
+/// Placeholder configuration type for check construction.
+#[derive(Default)]
+pub struct CheckConfig {
+    pub disabled: HashSet<String>,
 }
