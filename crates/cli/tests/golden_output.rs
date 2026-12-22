@@ -63,3 +63,8 @@ fn sarif_output_matches_golden() {
 fn markdown_output_matches_golden() {
     assert_matches_golden("--markdown", "scan-vulnerable.md");
 }
+
+#[test]
+fn bitbucket_output_matches_golden() {
+    assert_matches_golden("--bitbucket", "scan-vulnerable.bitbucket.json");
+}
