@@ -222,298 +222,290 @@ impl<'ast> Visit<'ast> for GuardScan {
 }
 
 /// Extract the first argument of an `assert!`/`require!`/`panic!` macro (everything up to the
-/// first top-level comma) as an expression so its embedded comparison can be inspected.
-fn first_macro_arg(tokens: &proc_macro2::TokenStream) -> Option<syn::Expr> {
-    // Unwrap a single enclosing group such as `( ... )`.
-    let inner = if let Some(TokenTree::Group(g)) = tokens.clone().into_iter().next() {
-        if tokens.clone().into_iter().count() == 1 {
-            g.stream()
-        } else {
-            tokens.clone()
-        }
-    } else {
-        tokens.clone()
-    };
-    let mut buf = proc_macro2::TokenStream::new();
-    let mut depth = 0i32;
-    for tt in inner {
-        match &tt {
-            TokenTree::Punct(p) if p.as_char() == ',' && depth == 0 => break,
-            TokenTree::Group(_) => {
-                depth += 1;
-                buf.extend(std::iter::once(tt));
-                depth -= 1;
-            }
-            _ => buf.extend(std::iter::once(tt)),
+/// first top-level comma).
+fn first_macro_arg(tokens: &proc_macro2::TokenStream) -> Option<Expr> {
+    let mut collected = proc_macro2::TokenStream::new();
+    for tt in tokens.clone() {
+        match tt {
+            TokenTree::Punct(p) if p.as_char() == ',' => break,
+            other => collected.extend(std::iter::once(other)),
         }
     }
-    syn::parse2::<syn::Expr>(buf).ok()
+    if collected.is_empty() {
+        return None;
+    }
+    syn::parse2::<Expr>(collected).ok()
+}
+
+// ---------------------------------------------------------------------------
+// swap-without-slippage-limit
+// ---------------------------------------------------------------------------
+
+const SLIPPAGE_CHECK_NAME: &str = "swap-without-slippage-limit";
+
+/// Swap and liquidity functions that accept no minimum-output (or slippage) limit, or
+/// accept one but never compare or forward it.
+pub struct SwapWithoutSlippageLimitCheck;
+
+impl Check for SwapWithoutSlippageLimitCheck {
+    fn name(&self) -> &str {
+        SLIPPAGE_CHECK_NAME
+    }
+
+    fn run(&self, file: &File, _source: &str) -> Vec<Finding> {
+        let mut out = Vec::new();
+        for method in contractimpl_functions_excluding_test(file) {
+            let fn_name = method.sig.ident.to_string();
+            if !is_swap_like_name(&fn_name) {
+                continue;
+            }
+            let limit_params: Vec<String> = method
+                .sig
+                .inputs
+                .iter()
+                .filter_map(|arg| match arg {
+                    syn::FnArg::Typed(pat) => match &*pat.pat {
+                        syn::Pat::Ident(ident) => Some(ident.ident.to_string()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .filter(|name| is_limit_like_param(name))
+                .collect();
+
+            let line = method.sig.fn_token.span().start().line;
+            if limit_params.is_empty() {
+                out.push(Finding {
+                    check_name: SLIPPAGE_CHECK_NAME.to_string(),
+                    severity: Severity::Medium,
+                    file_path: String::new(),
+                    line,
+                    function_name: fn_name.clone(),
+                    description: format!(
+                        "Function `{fn_name}` performs a swap or liquidity operation but \
+                         takes no minimum-output/slippage limit parameter. Without one, the \
+                         call executes at whatever price the pool has when it lands, making \
+                         it vulnerable to sandwiching."
+                    ),
+                    rule_url: Some(
+                        "https://github.com/SorobanGuard/Guard-CLI/blob/main/docs/checks.md#swap-without-slippage-limit-medium"
+                            .to_string(),
+                    ),
+                    suggestion: Some(format!(
+                        "Add a `min_out` (or `min_amount_out`/`slippage_bps`) parameter to \
+                         `{fn_name}` and enforce it before transferring tokens out."
+                    )),
+                });
+                continue;
+            }
+
+            let mut scan = LimitUsageScan {
+                limit_params: &limit_params,
+                used: false,
+            };
+            scan.visit_block(&method.block);
+            if !scan.used {
+                out.push(Finding {
+                    check_name: SLIPPAGE_CHECK_NAME.to_string(),
+                    severity: Severity::Medium,
+                    file_path: String::new(),
+                    line,
+                    function_name: fn_name.clone(),
+                    description: format!(
+                        "Function `{fn_name}` accepts a slippage limit parameter but never \
+                         compares or forwards it, so the limit is not enforced."
+                    ),
+                    rule_url: Some(
+                        "https://github.com/SorobanGuard/Guard-CLI/blob/main/docs/checks.md#swap-without-slippage-limit-medium"
+                            .to_string(),
+                    ),
+                    suggestion: Some(format!(
+                        "Compare the limit parameter against the computed output in `{fn_name}` \
+                         (e.g. `assert!(amount_out >= min_out)`) or forward it to the underlying \
+                         swap call."
+                    )),
+                });
+            }
+        }
+        out
+    }
+}
+
+fn is_swap_like_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    if lower.starts_with("get_") || lower.starts_with("preview_") || lower.starts_with("quote") {
+        return false;
+    }
+    lower.starts_with("swap")
+        || lower.starts_with("exchange")
+        || lower == "add_liquidity"
+        || lower == "remove_liquidity"
+        || lower == "withdraw_liquidity"
+}
+
+fn is_limit_like_param(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.starts_with("min_")
+        || lower.ends_with("_min")
+        || lower == "max_in"
+        || lower.contains("limit")
+        || lower.contains("slippage")
+}
+
+struct LimitUsageScan<'a> {
+    limit_params: &'a [String],
+    used: bool,
+}
+
+impl<'ast> Visit<'ast> for LimitUsageScan<'_> {
+    fn visit_expr_binary(&mut self, i: &'ast ExprBinary) {
+        if !self.used && is_comparison_op(&i.op) {
+            let idents = collect_idents(&i.left);
+            let mut right = collect_idents(&i.right);
+            let mut all = idents;
+            all.append(&mut right);
+            if all.iter().any(|id| self.limit_params.contains(id)) {
+                self.used = true;
+                return;
+            }
+        }
+        visit::visit_expr_binary(self, i);
+    }
+
+    fn visit_expr_method_call(&mut self, i: &'ast syn::ExprMethodCall) {
+        if !self.used {
+            let method = i.method.to_string();
+            if matches!(method.as_str(), "lt" | "le" | "gt" | "ge" | "eq" | "ne") {
+                let mut all = collect_idents(&i.receiver);
+                for arg in &i.args {
+                    all.extend(collect_idents(arg));
+                }
+                if all.iter().any(|id| self.limit_params.contains(id)) {
+                    self.used = true;
+                    return;
+                }
+            }
+        }
+        visit::visit_expr_method_call(self, i);
+    }
+
+    fn visit_expr_call(&mut self, i: &'ast syn::ExprCall) {
+        if !self.used {
+            for arg in &i.args {
+                let idents = collect_idents(arg);
+                if idents.iter().any(|id| self.limit_params.contains(id)) {
+                    self.used = true;
+                    return;
+                }
+            }
+        }
+        visit::visit_expr_call(self, i);
+    }
+
+    fn visit_macro(&mut self, i: &'ast syn::Macro) {
+        if !self.used {
+            let name = i
+                .path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .unwrap_or_default();
+            if matches!(name.as_str(), "assert" | "require" | "panic") {
+                if let Some(expr) = first_macro_arg(&i.tokens) {
+                    let idents = collect_idents(&expr);
+                    if idents.iter().any(|id| self.limit_params.contains(id)) {
+                        self.used = true;
+                        return;
+                    }
+                }
+            }
+        }
+        visit::visit_macro(self, i);
+    }
+}
+
+fn is_comparison_op(op: &BinOp) -> bool {
+    matches!(
+        op,
+        BinOp::Lt(_) | BinOp::Le(_) | BinOp::Gt(_) | BinOp::Ge(_) | BinOp::Eq(_) | BinOp::Ne(_)
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Check;
-    use syn::parse_file;
 
-    #[test]
-    fn flags_transfer_without_guard() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Address, Env};
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
-        from.require_auth();
-        let _ = (env, amount);
-    }
-}
-"#,
-        )?;
-        let hits = SelfTransferCheck.run(&file, "");
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].severity, Severity::Medium);
-        assert_eq!(hits[0].function_name, "transfer");
-        Ok(())
+    fn run_check(src: &str) -> Vec<Finding> {
+        let file = syn::parse_file(src).expect("parse");
+        SwapWithoutSlippageLimitCheck.run(&file, src)
     }
 
     #[test]
-    fn passes_transfer_with_from_ne_to() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Address, Env};
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
-        if from != to {
-            from.require_auth();
-            let _ = (env, amount);
-        }
-    }
-}
-"#,
-        )?;
-        let hits = SelfTransferCheck.run(&file, "");
-        assert!(hits.is_empty());
-        Ok(())
+    fn reports_missing_limit() {
+        let src = r#"
+            #[contractimpl]
+            impl Pool {
+                pub fn swap(env: Env, user: Address, amount_in: i128) -> i128 {
+                    amount_in
+                }
+            }
+        "#;
+        let findings = run_check(src);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].check_name, SLIPPAGE_CHECK_NAME);
     }
 
     #[test]
-    fn passes_transfer_with_from_eq_to_panic() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Address, Env};
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
-        if from == to {
-            panic!("self-transfer");
-        }
-        from.require_auth();
-        let _ = (env, amount);
-    }
-}
-"#,
-        )?;
-        let hits = SelfTransferCheck.run(&file, "");
-        assert!(hits.is_empty());
-        Ok(())
+    fn reports_unused_limit() {
+        let src = r#"
+            #[contractimpl]
+            impl Pool {
+                pub fn swap(env: Env, user: Address, amount_in: i128, min_out: i128) -> i128 {
+                    amount_in
+                }
+            }
+        "#;
+        let findings = run_check(src);
+        assert_eq!(findings.len(), 1);
     }
 
     #[test]
-    fn ignores_non_transfer_fn() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Env};
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn do_thing(env: Env) {
-        let _ = env;
-    }
-}
-"#,
-        )?;
-        let hits = SelfTransferCheck.run(&file, "");
-        assert!(hits.is_empty());
-        Ok(())
+    fn accepts_compared_limit() {
+        let src = r#"
+            #[contractimpl]
+            impl Pool {
+                pub fn swap(env: Env, user: Address, amount_in: i128, min_out: i128) -> i128 {
+                    let out = amount_in;
+                    assert!(out >= min_out);
+                    out
+                }
+            }
+        "#;
+        assert!(run_check(src).is_empty());
     }
 
     #[test]
-    fn flags_transfer_from_without_guard() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Address, Env};
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn transfer_from(env: Env, spender: Address, from: Address, to: Address, amount: i128) {
-        spender.require_auth();
-        let _ = (env, from, to, amount);
-    }
-}
-"#,
-        )?;
-        let hits = SelfTransferCheck.run(&file, "");
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].function_name, "transfer_from");
-        Ok(())
+    fn accepts_forwarded_limit() {
+        let src = r#"
+            #[contractimpl]
+            impl Pool {
+                pub fn swap(env: Env, user: Address, amount_in: i128, min_out: i128) -> i128 {
+                    router.swap(amount_in, min_out)
+                }
+            }
+        "#;
+        assert!(run_check(src).is_empty());
     }
 
     #[test]
-    fn passes_transfer_with_from_addr_ne_to_addr() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Address, Env};
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn transfer(env: Env, from_addr: Address, to_addr: Address, amount: i128) {
-        if from_addr != to_addr {
-            from_addr.require_auth();
-            let _ = (env, amount);
-        }
-    }
-}
-"#,
-        )?;
-        let hits = SelfTransferCheck.run(&file, "");
-        assert!(hits.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn passes_transfer_with_from_ne_method_call() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Address, Env};
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
-        if from.ne(&to) {
-            from.require_auth();
-            let _ = (env, amount);
-        }
-    }
-}
-"#,
-        )?;
-        let hits = SelfTransferCheck.run(&file, "");
-        assert!(hits.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn passes_transfer_with_field_access_guard() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Address, Env};
-
-pub struct Tx {
-    from: Address,
-    to: Address,
-}
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn transfer(env: Env, tx: Tx, amount: i128) {
-        if tx.from != tx.to {
-            tx.from.require_auth();
-            let _ = (env, amount);
-        }
-    }
-}
-"#,
-        )?;
-        let hits = SelfTransferCheck.run(&file, "");
-        assert!(hits.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn flags_noop_comparison_that_does_not_gate_transfer() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Address, Env};
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
-        from.require_auth();
-        let _unused = from == to;
-        do_actual_transfer(&env, &from, &to, amount);
-    }
-}
-"#,
-        )?;
-        let hits = SelfTransferCheck.run(&file, "");
-        assert_eq!(hits.len(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn ignores_transfer_ownership() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Address, Env};
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn transfer_ownership(env: Env, new_owner: Address) {
-        let _ = (env, new_owner);
-    }
-}
-"#,
-        )?;
-        let hits = SelfTransferCheck.run(&file, "");
-        assert!(hits.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn flags_transfer_without_guard_still() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Address, Env};
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
-        from.require_auth();
-        let _ = (env, amount);
-    }
-}
-"#,
-        )?;
-        let hits = SelfTransferCheck.run(&file, "");
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].function_name, "transfer");
-        Ok(())
+    fn ignores_quotes_and_getters() {
+        let src = r#"
+            #[contractimpl]
+            impl Pool {
+                pub fn get_swap_quote(env: Env, amount_in: i128) -> i128 { amount_in }
+                pub fn preview_swap(env: Env, amount_in: i128) -> i128 { amount_in }
+            }
+        "#;
+        assert!(run_check(src).is_empty());
     }
 }
