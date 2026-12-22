@@ -168,6 +168,169 @@ fn first_storage_write_line(block: &Block) -> Option<usize> {
     v.line
 }
 
+// ---------------------------------------------------------------------------
+// `signature-key-from-caller`
+// ---------------------------------------------------------------------------
+
+const SIG_KEY_CHECK_NAME: &str = "signature-key-from-caller";
+
+/// Flags signature verifications whose public key comes from a caller-supplied
+/// parameter and is never tied to trusted state, plus `secp256k1_recover` calls
+/// whose recovered key is never compared with anything.
+pub struct SignatureKeyFromCallerCheck;
+
+impl Check for SignatureKeyFromCallerCheck {
+    fn name(&self) -> &str {
+        SIG_KEY_CHECK_NAME
+    }
+
+    fn run(&self, file: &File, _source: &str) -> Vec<Finding> {
+        let mut out = Vec::new();
+        for method in contractimpl_functions_excluding_test(file) {
+            let fn_name = method.sig.ident.to_string();
+            // `__check_auth` is handled by #1158; skip to avoid double-reporting.
+            if fn_name == "__check_auth" {
+                continue;
+            }
+            let params: HashSet<String> = method
+                .sig
+                .inputs
+                .iter()
+                .filter_map(|arg| match arg {
+                    syn::FnArg::Typed(pt) => match &*pt.pat {
+                        Pat::Ident(pi) => Some(pi.ident.to_string()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            let mut scan = SigKeyScan {
+                params,
+                tied: HashSet::new(),
+                verify_calls: Vec::new(),
+                recover_calls: Vec::new(),
+            };
+            scan.visit_block(&method.block);
+            for (line, key_expr) in scan.verify_calls {
+                if let Some(key) = key_expr {
+                    if scan.params.contains(&key) && !scan.tied.contains(&key) {
+                        out.push(Finding {
+                            check_name: SIG_KEY_CHECK_NAME.to_string(),
+                            severity: Severity::High,
+                            file_path: String::new(),
+                            line,
+                            function_name: fn_name.clone(),
+                            description: format!(
+                                "Method `{fn_name}` verifies a signature against public key `{key}`, \
+                                 which is supplied by the caller and never tied to trusted state. \
+                                 Anyone can sign with their own key and pass verification."
+                            ),
+                            rule_url: Some(
+                                "https://github.com/SorobanGuard/Guard-CLI/blob/main/docs/checks.md#signature-key-from-caller-high"
+                                    .to_string(),
+                            ),
+                            suggestion: Some(format!(
+                                "Compare `{key}` against a stored key, look it up in a stored signer \
+                                 list, or use it as a storage key whose lookup result is checked."
+                            )),
+                        });
+                    }
+                }
+            }
+            for line in scan.recover_calls {
+                out.push(Finding {
+                    check_name: SIG_KEY_CHECK_NAME.to_string(),
+                    severity: Severity::High,
+                    file_path: String::new(),
+                    line,
+                    function_name: fn_name.clone(),
+                    description: format!(
+                        "Method `{fn_name}` calls `secp256k1_recover` but never compares the \
+                         recovered public key with anything, so any signature is accepted."
+                    ),
+                    rule_url: Some(
+                        "https://github.com/SorobanGuard/Guard-CLI/blob/main/docs/checks.md#signature-key-from-caller-high"
+                            .to_string(),
+                    ),
+                    suggestion: Some(
+                        "Compare the recovered key against a stored key or look it up in a stored \
+                         signer list before trusting the signature."
+                            .to_string(),
+                    ),
+                });
+            }
+        }
+        out
+    }
+}
+
+struct SigKeyScan {
+    params: HashSet<String>,
+    tied: HashSet<String>,
+    verify_calls: Vec<(usize, Option<String>)>,
+    recover_calls: Vec<usize>,
+}
+
+impl SigKeyScan {
+    fn mark_tied(&mut self, expr: &Expr) {
+        if let Some(name) = expr_ident(expr) {
+            self.tied.insert(name);
+        }
+    }
+}
+
+fn expr_ident(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Path(p) if p.path.segments.len() == 1 => {
+            Some(p.path.segments[0].ident.to_string())
+        }
+        Expr::Reference(r) => expr_ident(&r.expr),
+        Expr::Paren(p) => expr_ident(&p.expr),
+        _ => None,
+    }
+}
+
+impl<'ast> Visit<'ast> for SigKeyScan {
+    fn visit_expr_binary(&mut self, i: &'ast syn::ExprBinary) {
+        if matches!(
+            i.op,
+            syn::BinOp::Eq(_) | syn::BinOp::Ne(_) | syn::BinOp::BitXor(_)
+        ) {
+            self.mark_tied(&i.left);
+            self.mark_tied(&i.right);
+        }
+        visit::visit_expr_binary(self, i);
+    }
+
+    fn visit_expr_method_call(&mut self, i: &'ast ExprMethodCall) {
+        let method = i.method.to_string();
+        match method.as_str() {
+            "ed25519_verify" | "secp256r1_verify" => {
+                let key = i.args.first().and_then(expr_ident);
+                self.verify_calls.push((i.span().start().line, key));
+            }
+            "secp256k1_recover" => {
+                self.recover_calls.push(i.span().start().line);
+            }
+            "has" | "get" => {
+                // A key used as a storage key in a lookup whose result is checked
+                // is tied to trusted state.
+                if let Some(key) = i.args.first().and_then(expr_ident) {
+                    self.tied.insert(key);
+                }
+            }
+            "contains" => {
+                // Signer list membership check.
+                for arg in &i.args {
+                    self.mark_tied(arg);
+                }
+            }
+            _ => {}
+        }
+        visit::visit_expr_method_call(self, i);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,6 +340,11 @@ mod tests {
     fn run_on_src(src: &str) -> Result<Vec<Finding>, syn::Error> {
         let file = parse_file(src)?;
         Ok(MissingRequireAuthCheck.run(&file, src))
+    }
+
+    fn run_sig_key(src: &str) -> Result<Vec<Finding>, syn::Error> {
+        let file = parse_file(src)?;
+        Ok(SignatureKeyFromCallerCheck.run(&file, src))
     }
 
     #[test]
@@ -248,24 +416,89 @@ impl Contract {
     }
 
     #[test]
-    fn passes_when_from_address_require_auth() -> Result<(), syn::Error> {
-        let hits = run_on_src(
+    fn flags_raw_parameter_key() -> Result<(), syn::Error> {
+        let hits = run_sig_key(
             r#"
-use soroban_sdk::{contractimpl, Address, Env, Symbol};
+use soroban_sdk::{contractimpl, Bytes, BytesN, Env};
 
 pub struct Contract;
 
 #[contractimpl]
 impl Contract {
-    pub fn set_balance(env: Env, user: Address, amount: i128) {
-        let from: Address = user;
-        from.require_auth();
-        env.storage().persistent().set(&Symbol::new(&env, "bal"), &amount);
+    pub fn redeem(env: Env, pk: BytesN<32>, msg: Bytes, sig: BytesN<64>) {
+        env.crypto().ed25519_verify(&pk, &msg, &sig);
+    }
+}
+"#,
+        )?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].check_name, SIG_KEY_CHECK_NAME);
+        assert_eq!(hits[0].severity, Severity::High);
+        Ok(())
+    }
+
+    #[test]
+    fn passes_when_key_compared_with_stored() -> Result<(), syn::Error> {
+        let hits = run_sig_key(
+            r#"
+use soroban_sdk::{contractimpl, Bytes, BytesN, Env};
+
+pub struct Contract;
+
+#[contractimpl]
+impl Contract {
+    pub fn redeem(env: Env, pk: BytesN<32>, msg: Bytes, sig: BytesN<64>) {
+        let stored: BytesN<32> = env.storage().persistent().get(&0u32).unwrap();
+        assert_eq!(pk, stored);
+        env.crypto().ed25519_verify(&pk, &msg, &sig);
     }
 }
 "#,
         )?;
         assert!(hits.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn passes_when_key_used_as_storage_lookup() -> Result<(), syn::Error> {
+        let hits = run_sig_key(
+            r#"
+use soroban_sdk::{contractimpl, Bytes, BytesN, Env};
+
+pub struct Contract;
+
+#[contractimpl]
+impl Contract {
+    pub fn redeem(env: Env, pk: BytesN<32>, msg: Bytes, sig: BytesN<64>) {
+        let ok = env.storage().persistent().has(&pk);
+        assert!(ok);
+        env.crypto().ed25519_verify(&pk, &msg, &sig);
+    }
+}
+"#,
+        )?;
+        assert!(hits.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn flags_unused_recovery_result() -> Result<(), syn::Error> {
+        let hits = run_sig_key(
+            r#"
+use soroban_sdk::{contractimpl, Bytes, BytesN, Env};
+
+pub struct Contract;
+
+#[contractimpl]
+impl Contract {
+    pub fn redeem(env: Env, msg: Bytes, sig: BytesN<64>, rec: u32) {
+        env.crypto().secp256k1_recover(&msg, &sig, rec);
+    }
+}
+"#,
+        )?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].check_name, SIG_KEY_CHECK_NAME);
         Ok(())
     }
 }

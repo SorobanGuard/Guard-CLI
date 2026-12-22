@@ -21,6 +21,7 @@ pub mod overflow;
 pub mod panics;
 pub mod reentrancy;
 pub mod reinit;
+pub mod signature_key_from_caller;
 pub mod std_imports;
 pub mod storage;
 pub mod transfer;
@@ -59,6 +60,7 @@ pub use overflow::UncheckedArithmeticCheck;
 pub use panics::PanicInContractCheck;
 pub use reentrancy::ReentrancyRiskCheck;
 pub use reinit::ReInitializationRiskCheck;
+pub use signature_key_from_caller::SignatureKeyFromCallerCheck;
 pub use std_imports::ForbiddenStdImportsCheck;
 pub use storage::UnsafeStoragePatternsCheck;
 pub use transfer::SelfTransferCheck;
@@ -225,32 +227,42 @@ fn all_checks_base() -> Vec<Box<dyn Check + Send + Sync>> {
         Box::new(UnsafeRandomnessCheck),
         Box::new(UncheckedDivisorCheck),
         Box::new(PanicInContractCheck),
-        Box::new(UnprotectedUpgradeCheck),
-        Box::new(UnprotectedTokenMintCheck),
-        Box::new(UnboundedStorageKeyCheck),
+        Box::new(SignatureKeyFromCallerCheck),
         Box::new(MissingInputLengthBoundCheck),
         Box::new(MissingNonceCheck),
-        Box::new(LargeLoopCheck),
-        Box::new(UninitializedStorageReadCheck),
         Box::new(UnprotectedContractDeploymentCheck),
+        Box::new(UnprotectedTokenMintCheck),
+        Box::new(UnprotectedUpgradeCheck),
+        Box::new(UninitializedStorageReadCheck),
         Box::new(UncheckedTokenAmountCheck),
+        Box::new(UnboundedStorageKeyCheck),
         Box::new(MissingEventForAdminChangeCheck),
+        Box::new(LargeLoopCheck),
+        Box::new(ReentrancyRiskCheck),
     ]
 }
 
-/// Metadata describing a built-in check, used for registry consistency tests and docs.
+/// Metadata describing a built-in check, used for documentation and registry consistency.
 pub struct CheckMetadata {
     pub name: &'static str,
     pub severity: Severity,
+    pub description: &'static str,
     pub rule_url: &'static str,
 }
 
 /// Metadata for every built-in check, keyed by check name.
 pub const CHECK_METADATA: &[CheckMetadata] = &[
     CheckMetadata {
-        name: "unbounded-storage-key",
-        severity: Severity::Medium,
-        rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#unbounded-storage-key",
+        name: "missing-require-auth",
+        severity: Severity::High,
+        description: "State-changing function lacks require_auth",
+        rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#missing-require-auth",
+    },
+    CheckMetadata {
+        name: "signature-key-from-caller",
+        severity: Severity::High,
+        description: "Signature verified against a public key supplied by the caller and never tied to trusted state",
+        rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#signature-key-from-caller",
     },
 ];
 
@@ -260,12 +272,6 @@ pub fn default_checks() -> Vec<Box<dyn Check + Send + Sync>> {
 }
 
 /// Return the default set of checks with configuration applied.
-pub fn default_checks_with_config(_config: &CheckConfig) -> Vec<Box<dyn Check + Send + Sync>> {
+pub fn default_checks_with_config(_config: &HashSet<String>) -> Vec<Box<dyn Check + Send + Sync>> {
     all_checks_base()
-}
-
-/// Placeholder configuration type for check construction.
-#[derive(Default)]
-pub struct CheckConfig {
-    pub disabled: HashSet<String>,
 }
