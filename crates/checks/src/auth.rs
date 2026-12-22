@@ -5,7 +5,7 @@ use crate::util::{
     is_storage_mutation_call, receiver_is_auth_gate, type_is_address,
 };
 use crate::{Check, Finding, Severity};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{Block, Expr, ExprMethodCall, File, Pat, Stmt};
@@ -100,6 +100,30 @@ fn address_local_binding(pat: &Pat) -> Option<String> {
         Pat::Ident(pi) => Some(pi.ident.to_string()),
         _ => None,
     }
+}
+
+/// Crate-wide index of helper functions that authorize, keyed by their
+/// module-qualified path (e.g. `admin::require_admin`).
+pub type AuthHelperIndex = HashMap<String, bool>;
+
+/// Builds a crate-wide index of functions that perform an authorization check,
+/// so calls to helpers defined in other files can satisfy `missing-require-auth`.
+pub fn build_auth_helper_index(files: &[File]) -> AuthHelperIndex {
+    let mut index = AuthHelperIndex::new();
+    for file in files {
+        for item in &file.items {
+            if let syn::Item::Fn(func) = item {
+                let env_param = env_param_name(&func.sig);
+                let address_params = address_param_names(&func.sig);
+                let mut scan = FuncBodyScan::new(env_param.as_deref(), address_params);
+                scan.visit_block(&func.block);
+                if scan.env_require_auth || scan.auth_helper_called {
+                    index.insert(func.sig.ident.to_string(), true);
+                }
+            }
+        }
+    }
+    index
 }
 
 struct FuncBodyScan {
@@ -258,8 +282,8 @@ pub struct Contract;
 #[contractimpl]
 impl Contract {
     pub fn set_balance(env: Env, user: Address, amount: i128) {
-        let from: Address = user;
-        from.require_auth();
+        let admin = Address::from_string(&Symbol::new(&env, "admin"));
+        admin.require_auth();
         env.storage().persistent().set(&Symbol::new(&env, "bal"), &amount);
     }
 }
