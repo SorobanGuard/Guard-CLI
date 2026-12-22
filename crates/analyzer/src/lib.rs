@@ -12,6 +12,7 @@ use std::io::BufRead;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use syn::spanned::Spanned;
+use syn::visit::{self, Visit};
 use thiserror::Error;
 use walkdir::WalkDir;
 
@@ -31,7 +32,9 @@ fn build_fn_spans(file: &syn::File) -> Vec<FnSpan> {
         .map(|(impl_type, method)| FnSpan {
             impl_type,
             function_name: method.sig.ident.to_string(),
-            start_line: method.sig.ident.span().start().line,
+            // Include leading attributes and doc comments so a suppression comment
+            // above them resolves to this method.
+            start_line: method.span().start().line,
             end_line: method.block.span().end().line,
         })
         .collect()
@@ -214,43 +217,178 @@ fn parse_allow_checks(line: &str) -> Option<Vec<String>> {
     (!checks.is_empty()).then_some(checks)
 }
 
-/// Index of the first line at or after `from` that carries actual code, skipping the
-/// lines rustfmt and normal documentation routinely insert between a suppression
-/// comment and the item it applies to: blank lines, `//` / `///` / `//!` comments, and
-/// `#[...]` / `#![...]` attribute lines.
-fn next_substantive_line(lines: &[&str], from: usize) -> Option<usize> {
-    (from..lines.len()).find(|&i| {
-        let t = lines[i].trim_start();
-        !(t.is_empty() || t.starts_with("//") || t.starts_with("#[") || t.starts_with("#!["))
-    })
+/// Kind of syntax-tree node a suppression comment attaches to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetKind {
+    Method,
+    Item,
+    Stmt,
 }
 
-fn parse_suppressions(source: &str, fn_spans: &[FnSpan]) -> Suppressions {
+impl TargetKind {
+    /// Tie-break for two targets that start on the same line: prefer the method,
+    /// then the enclosing item, then the statement.
+    fn rank(self) -> u8 {
+        match self {
+            TargetKind::Method => 0,
+            TargetKind::Item => 1,
+            TargetKind::Stmt => 2,
+        }
+    }
+}
+
+/// A syntax-tree node that a suppression comment can cover, with its full 1-based
+/// source-line span. Attributes and doc comments are included.
+#[derive(Clone, Debug)]
+struct SuppressionTarget {
+    start_line: usize,
+    end_line: usize,
+    kind: TargetKind,
+    impl_type: Option<String>,
+    function_name: Option<String>,
+}
+
+/// The line of the opening brace of a block-like expression's header, so a
+/// suppression above `if` / `for` / `match` covers only the header, not the body.
+fn block_expression_header_line(expr: &syn::Expr) -> Option<usize> {
+    match expr {
+        syn::Expr::If(e) => Some(e.then_branch.brace_token.span.open().start().line),
+        syn::Expr::ForLoop(e) => Some(e.body.brace_token.span.open().start().line),
+        syn::Expr::While(e) => Some(e.body.brace_token.span.open().start().line),
+        syn::Expr::Loop(e) => Some(e.body.brace_token.span.open().start().line),
+        syn::Expr::Match(e) => Some(e.brace_token.span.open().start().line),
+        syn::Expr::Block(e) => Some(e.block.brace_token.span.open().start().line),
+        syn::Expr::Unsafe(e) => Some(e.block.brace_token.span.open().start().line),
+        syn::Expr::Async(e) => Some(e.block.brace_token.span.open().start().line),
+        syn::Expr::TryBlock(e) => Some(e.block.brace_token.span.open().start().line),
+        syn::Expr::Const(e) => Some(e.block.brace_token.span.open().start().line),
+        _ => None,
+    }
+}
+
+/// Full line span of a statement. For a statement whose top-level expression
+/// contains a block, trim the end to the header's opening brace so the body is
+/// not hidden by a suppression comment.
+fn statement_target_span(stmt: &syn::Stmt) -> (usize, usize) {
+    let span = stmt.span();
+    let start_line = span.start().line;
+    let mut end_line = span.end().line;
+    let expr = match stmt {
+        syn::Stmt::Expr(expr, _) => Some(expr),
+        syn::Stmt::Local(local) => local.init.as_ref().map(|init| &*init.expr),
+        _ => None,
+    };
+    if let Some(expr) = expr {
+        if let Some(header_end) = block_expression_header_line(expr) {
+            end_line = end_line.min(header_end);
+        }
+    }
+    (start_line, end_line)
+}
+
+struct TargetCollector<'a> {
+    fn_spans: &'a [FnSpan],
+    targets: Vec<SuppressionTarget>,
+}
+
+impl<'ast> Visit<'ast> for TargetCollector<'_> {
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        let span = item.span();
+        self.targets.push(SuppressionTarget {
+            start_line: span.start().line,
+            end_line: span.end().line,
+            kind: TargetKind::Item,
+            impl_type: None,
+            function_name: None,
+        });
+        visit::visit_item(self, item);
+    }
+
+    fn visit_impl_item_fn(&mut self, method: &'ast syn::ImplItemFn) {
+        let span = method.span();
+        let end_line = method.block.span().end().line;
+        let function_name = method.sig.ident.to_string();
+        let matching = self.fn_spans.iter().find(|s| {
+            s.function_name == function_name
+                && s.start_line == span.start().line
+                && s.end_line == end_line
+        });
+        let (kind, impl_type) = match matching {
+            Some(fn_span) => (TargetKind::Method, Some(fn_span.impl_type.clone())),
+            None => (TargetKind::Item, None),
+        };
+        self.targets.push(SuppressionTarget {
+            start_line: span.start().line,
+            end_line,
+            kind,
+            impl_type,
+            function_name: Some(function_name),
+        });
+        visit::visit_impl_item_fn(self, method);
+    }
+
+    fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+        // `Stmt::Item` is already collected by `visit_item`.
+        if !matches!(stmt, syn::Stmt::Item(_)) {
+            let (start_line, end_line) = statement_target_span(stmt);
+            self.targets.push(SuppressionTarget {
+                start_line,
+                end_line,
+                kind: TargetKind::Stmt,
+                impl_type: None,
+                function_name: None,
+            });
+        }
+        visit::visit_stmt(self, stmt);
+    }
+}
+
+/// Resolve every suppression comment to the next statement or item in the syntax
+/// tree and cover that node's full span. Attributes and doc comments are part of
+/// the node span, so they may sit between the comment and the target.
+fn parse_suppressions(source: &str, file: &syn::File, fn_spans: &[FnSpan]) -> Suppressions {
     let lines: Vec<&str> = source.lines().collect();
     let mut suppressions = Suppressions::default();
+
+    let mut collector = TargetCollector {
+        fn_spans,
+        targets: Vec::new(),
+    };
+    collector.visit_file(file);
+    let mut targets = collector.targets;
+    targets.sort_by(|a, b| {
+        a.start_line
+            .cmp(&b.start_line)
+            .then_with(|| b.end_line.cmp(&a.end_line))
+            .then_with(|| a.kind.rank().cmp(&b.kind.rank()))
+    });
 
     for (idx, line) in lines.iter().enumerate() {
         let Some(checks) = parse_allow_checks(line) else {
             continue;
         };
-        let Some(target_idx) = next_substantive_line(&lines, idx + 1) else {
+        let comment_line = idx + 1;
+        let Some(target) = targets.iter().find(|t| t.start_line > comment_line) else {
             continue;
         };
-        let target_line_number = target_idx + 1;
-        // Resolve the target from the parsed `#[contractimpl]` spans, keyed on the line
-        // the method starts on - never by scanning the raw text for `"fn "`, which also
-        // matches comments, string literals, and type positions.
-        if let Some(span) = fn_spans.iter().find(|s| s.start_line == target_line_number) {
-            for check in checks {
-                suppressions.function_checks.insert((
-                    span.impl_type.clone(),
-                    span.function_name.clone(),
-                    check,
-                ));
+        match target.kind {
+            TargetKind::Method => {
+                let impl_type = target.impl_type.clone().unwrap_or_default();
+                let function_name = target.function_name.clone().unwrap_or_default();
+                for check in checks {
+                    suppressions.function_checks.insert((
+                        impl_type.clone(),
+                        function_name.clone(),
+                        check,
+                    ));
+                }
             }
-        } else {
-            for check in checks {
-                suppressions.line_checks.insert((target_line_number, check));
+            TargetKind::Item | TargetKind::Stmt => {
+                for line_no in target.start_line..=target.end_line {
+                    for check in &checks {
+                        suppressions.line_checks.insert((line_no, check.clone()));
+                    }
+                }
             }
         }
     }
@@ -301,23 +439,6 @@ fn is_suppressed(finding: &Finding, suppressions: &Suppressions, fn_spans: &[FnS
         lookup_fn_name.to_string(),
         finding.check_name.clone(),
     ))
-}
-
-/// The path relative to `root` shown in findings: the bare file name when `root`
-/// itself is a single file, otherwise the path stripped of the `root` prefix.
-/// Shared by every scan entry point so the copies of this logic can't drift (issue #630).
-fn file_label(path: &Path, root: &Path) -> String {
-    if root.is_file() {
-        path.file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string()
-    } else {
-        path.strip_prefix(root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .to_string()
-    }
 }
 
 /// Drop only findings that are identical in everything a reader would use to tell
@@ -568,7 +689,7 @@ fn run_checks_for_file(
     })?;
     let file_label = file_label(path, root);
     let fn_spans = build_fn_spans(&syn_file);
-    let suppressions = parse_suppressions(&content, &fn_spans);
+    let suppressions = parse_suppressions(&content, &syn_file, &fn_spans);
 
     let mut findings: Vec<Finding> = Vec::new();
     let mut check_panics: Vec<ScanError> = Vec::new();
@@ -700,25 +821,6 @@ pub fn scan_directory_with_checks(
         .collect();
 
     Ok((results, files_scanned, files_skipped, check_panics))
-}
-
-/// Report-friendly path: lossy UTF-8 with `/` separators on every platform.
-fn path_to_report_string(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace(std::path::MAIN_SEPARATOR, "/")
-}
-
-/// Label a finding's file relative to the scan root (or by file name when the
-/// root is itself a file).
-fn file_label(path: &Path, root: &Path) -> String {
-    if root.is_file() {
-        path.file_name()
-            .map(Path::new)
-            .map(path_to_report_string)
-            .unwrap_or_default()
-    } else {
-        path_to_report_string(path.strip_prefix(root).unwrap_or(path))
-    }
 }
 
 /// Report-friendly path: lossy UTF-8 with `/` separators on every platform.
@@ -1607,7 +1709,7 @@ impl C {
     fn suppressions_for(src: &str) -> Suppressions {
         let file = syn::parse_file(src).expect("fixture should parse");
         let fn_spans = build_fn_spans(&file);
-        parse_suppressions(src, &fn_spans)
+        parse_suppressions(src, &file, &fn_spans)
     }
 
     fn has_fn_suppression(s: &Suppressions, func: &str, check: &str) -> bool {
@@ -1679,6 +1781,118 @@ impl C {
         assert!(s.function_checks.is_empty());
     }
 
+    fn finding_at(line: usize, function_name: &str, check: &str) -> Finding {
+        Finding {
+            check_name: check.to_string(),
+            severity: soroban_guard_checks::Severity::Medium,
+            file_path: String::new(),
+            line,
+            function_name: function_name.to_string(),
+            description: String::new(),
+            rule_url: None,
+            suggestion: None,
+        }
+    }
+
+    #[test]
+    fn suppression_covers_the_full_span_of_a_multiline_statement() {
+        let src = "\
+#[contractimpl]
+impl C {
+    pub fn go(env: Env, rate: u128, amount: u128) {
+        // soroban-guard: allow(unchecked-arithmetic)
+        let total =
+            rate * amount;
+        let _ = (env, total);
+    }
+}
+";
+        let file = syn::parse_file(src).expect("fixture should parse");
+        let fn_spans = build_fn_spans(&file);
+        let s = parse_suppressions(src, &file, &fn_spans);
+
+        // Lines 5-6 are the whole `let total = rate * amount;` statement.
+        assert!(s
+            .line_checks
+            .contains(&(5, "unchecked-arithmetic".to_string())));
+        assert!(s
+            .line_checks
+            .contains(&(6, "unchecked-arithmetic".to_string())));
+        // Line 7 is the next statement and must stay reported.
+        assert!(!s
+            .line_checks
+            .contains(&(7, "unchecked-arithmetic".to_string())));
+        assert!(is_suppressed(
+            &finding_at(6, "go", "unchecked-arithmetic"),
+            &s,
+            &fn_spans
+        ));
+        assert!(!is_suppressed(
+            &finding_at(7, "go", "unchecked-arithmetic"),
+            &s,
+            &fn_spans
+        ));
+    }
+
+    #[test]
+    fn suppression_binds_across_a_multiline_attribute() {
+        let src = "\
+#[contractimpl]
+impl C {
+    // soroban-guard: allow(missing-event-emission)
+    #[allow(
+        clippy::too_many_arguments
+    )]
+    pub fn a(env: Env) { let _ = env; }
+}
+";
+        let file = syn::parse_file(src).expect("fixture should parse");
+        let fn_spans = build_fn_spans(&file);
+        let s = parse_suppressions(src, &file, &fn_spans);
+        assert!(has_fn_suppression(&s, "a", "missing-event-emission"));
+        assert!(is_suppressed(
+            &finding_at(7, "a", "missing-event-emission"),
+            &s,
+            &fn_spans
+        ));
+    }
+
+    #[test]
+    fn suppression_above_an_if_covers_only_the_header() {
+        let src = "\
+#[contractimpl]
+impl C {
+    pub fn go(env: Env, x: u32) {
+        // soroban-guard: allow(unchecked-arithmetic)
+        if x > 0 {
+            let y = x + 1;
+            let _ = (env, y);
+        }
+    }
+}
+";
+        let file = syn::parse_file(src).expect("fixture should parse");
+        let fn_spans = build_fn_spans(&file);
+        let s = parse_suppressions(src, &file, &fn_spans);
+
+        assert!(s
+            .line_checks
+            .contains(&(5, "unchecked-arithmetic".to_string())));
+        assert!(!s
+            .line_checks
+            .contains(&(6, "unchecked-arithmetic".to_string())));
+        assert!(is_suppressed(
+            &finding_at(5, "go", "unchecked-arithmetic"),
+            &s,
+            &fn_spans
+        ));
+        assert!(!is_suppressed(
+            &finding_at(6, "go", "unchecked-arithmetic"),
+            &s,
+            &fn_spans
+        ));
+    }
+
     #[test]
     fn fn_in_a_string_literal_registers_no_function_suppression() {
         let src = "\
@@ -1736,7 +1950,7 @@ impl C {
 ";
         let file = syn::parse_file(src).expect("fixture should parse");
         let fn_spans = build_fn_spans(&file);
-        let suppressions = parse_suppressions(src, &fn_spans);
+        let suppressions = parse_suppressions(src, &file, &fn_spans);
 
         // Simulate an unchecked-divisor finding with an empty function_name,
         // as some checks emit.
