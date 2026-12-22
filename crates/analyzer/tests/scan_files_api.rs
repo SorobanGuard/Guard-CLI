@@ -82,3 +82,30 @@ fn scan_files_ignores_non_rust_paths_and_honors_excludes() {
 
     assert_eq!(scanned, 1);
 }
+
+#[test]
+fn scan_files_reports_deeply_nested_file_without_aborting() {
+    let root = temp_root("deep-nesting");
+    let normal = write(&root, "src/normal.rs", VULNERABLE);
+    let depth = 3_000;
+    let deep_src = format!(
+        "pub fn f() -> u32 {{ {}1{} }}\n",
+        "(".repeat(depth),
+        ")".repeat(depth)
+    );
+    let deep = write(&root, "src/deep.rs", &deep_src);
+
+    let result = scan_files(&[normal, deep], &root, &[], &[]);
+    fs::remove_dir_all(&root).unwrap();
+
+    let err = result.expect_err("deeply nested file must be reported as an error");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("deep.rs"),
+        "error should name the offending path, got: {msg}"
+    );
+    assert!(
+        msg.contains(&depth.to_string()),
+        "error should report the measured depth, got: {msg}"
+    );
+}
