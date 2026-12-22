@@ -271,10 +271,10 @@ fn ttl_fixtures() {
 
 #[test]
 fn input_length_fixtures() {
-    assert_fixture_pair("input-length", "missing-input-length-bound");
+    assert_fixture_pair("input-length", "unchecked-input-length");
 }
 
 #[test]
-fn large_loop_fixtures() {
-    assert_fixture_pair("large-loop", "large-loop");
+fn ambiguous_hash_preimage_fixtures() {
+    assert_fixture_pair("ambiguous-hash-preimage", "ambiguous-hash-preimage");
 }
