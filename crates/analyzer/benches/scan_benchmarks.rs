@@ -102,6 +102,23 @@ impl Large {
     });
 }
 
+fn benchmark_large_file_comment_lines(c: &mut Criterion) {
+    // Regression guard for #1230: a file with many plain comment lines used to
+    // make `hardcoded-address` quadratic in file length. Scan time should now
+    // scale linearly with the number of lines.
+    let mut source = String::new();
+    for i in 0..40_000 {
+        source.push_str(&format!("// comment line {i}\n"));
+    }
+    let large = black_box(source);
+
+    c.bench_function("whole_tree_scan_40k_comment_lines", |b| {
+        b.iter(|| {
+            analyze_source(&large, "comments.rs")
+        });
+    });
+}
+
 fn benchmark_visitor_overhead(c: &mut Criterion) {
     let source = black_box(load_fixture("counter"));
 
@@ -118,6 +135,7 @@ criterion_group!(
     benchmark_whole_tree_scan,
     benchmark_per_check_cost,
     benchmark_large_contract,
+    benchmark_large_file_comment_lines,
     benchmark_visitor_overhead
 );
 criterion_main!(benches);
