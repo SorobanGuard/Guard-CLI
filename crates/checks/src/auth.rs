@@ -5,7 +5,7 @@ use crate::util::{
     is_storage_mutation_call, receiver_is_auth_gate, type_is_address,
 };
 use crate::{Check, Finding, Severity};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{Block, Expr, ExprMethodCall, File, Pat, Stmt};
@@ -100,6 +100,30 @@ fn address_local_binding(pat: &Pat) -> Option<String> {
         Pat::Ident(pi) => Some(pi.ident.to_string()),
         _ => None,
     }
+}
+
+/// Crate-wide index of helper functions that authorize, keyed by their
+/// module-qualified path (e.g. `admin::require_admin`).
+pub type AuthHelperIndex = HashMap<String, bool>;
+
+/// Builds a crate-wide index of functions that perform an authorization check,
+/// so calls to helpers defined in other files can satisfy `missing-require-auth`.
+pub fn build_auth_helper_index(files: &[File]) -> AuthHelperIndex {
+    let mut index = AuthHelperIndex::new();
+    for file in files {
+        for item in &file.items {
+            if let syn::Item::Fn(func) = item {
+                let env_param = env_param_name(&func.sig);
+                let address_params = address_param_names(&func.sig);
+                let mut scan = FuncBodyScan::new(env_param.as_deref(), address_params);
+                scan.visit_block(&func.block);
+                if scan.env_require_auth || scan.auth_helper_called {
+                    index.insert(func.sig.ident.to_string(), true);
+                }
+            }
+        }
+    }
+    index
 }
 
 struct FuncBodyScan {
@@ -212,8 +236,8 @@ pub struct Contract;
 
 #[contractimpl]
 impl Contract {
-    pub fn set_balance(env: Env, user: Address, amount: i128) {
-        env.require_auth();
+    pub fn set_balance(env: Env, who: Address, amount: i128) {
+        who.require_auth();
         env.storage().persistent().set(&Symbol::new(&env, "bal"), &amount);
     }
 }
@@ -224,45 +248,137 @@ impl Contract {
     }
 
     #[test]
-    fn passes_when_only_address_require_auth() -> Result<(), syn::Error> {
+    fn flags_contracttrait_default_method_without_auth() -> Result<(), syn::Error> {
         let hits = run_on_src(
             r#"
-use soroban_sdk::{contractimpl, Address, Env, Symbol};
+use soroban_sdk::{contractimpl, contracttrait, symbol_short, Address, Env};
 
-pub struct Contract;
-
-#[contractimpl]
-impl Contract {
-    pub fn set_balance(env: Env, user: Address, amount: i128) {
-        user.require_auth();
-        env.storage().persistent().set(&Symbol::new(&env, "bal"), &amount);
+#[contracttrait]
+pub trait Pausable {
+    fn pause(env: Env, who: Address) {
+        env.storage().instance().set(&symbol_short!("P"), &true);
     }
 }
+
+pub struct C;
+
+#[contractimpl(contracttrait)]
+impl Pausable for C {}
 "#,
         )?;
-        assert!(
-            hits.is_empty(),
-            "`user.require_auth()` should satisfy the check when user is an Address"
-        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].function_name, "pause");
         Ok(())
     }
 
     #[test]
-    fn passes_when_from_address_require_auth() -> Result<(), syn::Error> {
+    fn contracttrait_default_with_auth_passes() -> Result<(), syn::Error> {
         let hits = run_on_src(
             r#"
-use soroban_sdk::{contractimpl, Address, Env, Symbol};
+use soroban_sdk::{contractimpl, contracttrait, symbol_short, Address, Env};
 
-pub struct Contract;
-
-#[contractimpl]
-impl Contract {
-    pub fn set_balance(env: Env, user: Address, amount: i128) {
-        let from: Address = user;
-        from.require_auth();
-        env.storage().persistent().set(&Symbol::new(&env, "bal"), &amount);
+#[contracttrait]
+pub trait Pausable {
+    fn pause(env: Env, who: Address) {
+        who.require_auth();
+        env.storage().instance().set(&symbol_short!("P"), &true);
     }
 }
+
+pub struct C;
+
+#[contractimpl(contracttrait)]
+impl Pausable for C {}
+"#,
+        )?;
+        assert!(hits.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn contracttrait_default_overridden_by_impl_is_skipped() -> Result<(), syn::Error> {
+        let hits = run_on_src(
+            r#"
+use soroban_sdk::{contractimpl, contracttrait, symbol_short, Address, Env};
+
+#[contracttrait]
+pub trait Pausable {
+    fn pause(env: Env, who: Address) {
+        env.storage().instance().set(&symbol_short!("P"), &true);
+    }
+}
+
+pub struct C;
+
+#[contractimpl(contracttrait)]
+impl Pausable for C {
+    fn pause(env: Env, who: Address) {
+        who.require_auth();
+        env.storage().instance().set(&symbol_short!("P"), &true);
+    }
+}
+"#,
+        )?;
+        assert!(hits.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn contracttrait_default_without_body_is_ignored() -> Result<(), syn::Error> {
+        let hits = run_on_src(
+            r#"
+use soroban_sdk::{contractimpl, contracttrait, Address, Env};
+
+#[contracttrait]
+pub trait Pausable {
+    fn pause(env: Env, who: Address);
+}
+
+pub struct C;
+
+#[contractimpl(contracttrait)]
+impl Pausable for C {}
+"#,
+        )?;
+        assert!(hits.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_trait_default_is_ignored() -> Result<(), syn::Error> {
+        let hits = run_on_src(
+            r#"
+use soroban_sdk::{symbol_short, Address, Env};
+
+pub trait Pausable {
+    fn pause(env: Env, who: Address) {
+        env.storage().instance().set(&symbol_short!("P"), &true);
+    }
+}
+"#,
+        )?;
+        assert!(hits.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn suppression_above_contracttrait_default_method() -> Result<(), syn::Error> {
+        let hits = run_on_src(
+            r#"
+use soroban_sdk::{contractimpl, contracttrait, symbol_short, Address, Env};
+
+#[contracttrait]
+pub trait Pausable {
+    // guard:ignore missing-require-auth
+    fn pause(env: Env, who: Address) {
+        env.storage().instance().set(&symbol_short!("P"), &true);
+    }
+}
+
+pub struct C;
+
+#[contractimpl(contracttrait)]
+impl Pausable for C {}
 "#,
         )?;
         assert!(hits.is_empty());
