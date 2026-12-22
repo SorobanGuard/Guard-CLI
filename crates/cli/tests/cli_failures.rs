@@ -1,5 +1,6 @@
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn temporary_directory(label: &str) -> PathBuf {
@@ -107,5 +108,39 @@ fn no_config_flag_disables_discovery() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn scan_handles_closed_stdout_pipe_quietly() {
+    let root = temporary_directory("broken-pipe");
+    std::fs::create_dir_all(root.join("contract/src")).unwrap();
+    std::fs::write(root.join("contract/src/lib.rs"), "pub fn harmless() {}\n").unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_soroban-guard"))
+        .args(["scan", "contract"])
+        .current_dir(&root)
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Close the read end immediately so the child's writes hit EPIPE.
+    drop(child.stdout.take());
+
+    let mut stderr = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+    let status = child.wait().unwrap();
+
+    assert!(
+        matches!(status.code(), Some(0) | Some(1)),
+        "expected scan exit code 0 or 1 on broken pipe, got {:?} (stderr: {stderr})",
+        status.code()
+    );
+    assert!(
+        !stderr.contains("panicked"),
+        "broken pipe should not panic: {stderr}"
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
