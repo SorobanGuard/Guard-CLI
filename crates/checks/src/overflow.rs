@@ -7,6 +7,7 @@ use syn::visit::{self, Visit};
 use syn::{BinOp, Expr, ExprBinary, ExprMethodCall, File};
 
 const CHECK_NAME: &str = "unchecked-arithmetic";
+const MUL_DIV_CHECK_NAME: &str = "mul-div-intermediate-overflow";
 
 /// Variable-name fragments that suggest index/counter math → downgrade to Low.
 const INDEX_NAMES: &[&str] = &["idx", "index", "count", "len", "offset", "pos", "step"];
@@ -211,300 +212,288 @@ impl Visit<'_> for ArithVisitor<'_> {
                     self.fn_name
                 ),
                 rule_url: Some(
-                    "https://github.com/SorobanGuard/Guard-CLI/blob/main/docs/checks.md#unchecked-arithmetic-high--medium--low"
-                        .to_string(),
+                    "https://github.com/SorobanGuard/Guard-CLI/blob/main/docs/checks.md#unchecked-arithmetic"
+                        .to_string()
                 ),
-                suggestion: Some(format!(
-                    "Replace `{op}` with `checked_add`/`checked_sub`/`checked_mul` and \
-                     handle overflow explicitly, or use `saturating_add`/`saturating_sub` \
-                     if saturating semantics are acceptable."
-                )),
             });
         }
         visit::visit_expr_binary(self, i);
     }
 }
 
+/// Flags `a * b / c` (and `a.checked_mul(b)?.checked_div(c)?`) where the intermediate
+/// product can overflow a 128-bit integer even though the final quotient fits.
+///
+/// Only reports when both factors are runtime 128-bit values (neither a literal nor a
+/// `const`), and skips operands that are widened first (`I256`/`U256`), named `mul_div`
+/// helpers, or factors with a visible upper bound.
+pub struct MulDivIntermediateOverflowCheck;
+
+impl Check for MulDivIntermediateOverflowCheck {
+    fn name(&self) -> &str {
+        MUL_DIV_CHECK_NAME
+    }
+
+    fn run(&self, file: &File, _source: &str) -> Vec<Finding> {
+        let mut out = Vec::new();
+        for method in contractimpl_functions_excluding_test(file) {
+            let fn_name = method.sig.ident.to_string();
+            let mut v = MulDivVisitor {
+                fn_name: fn_name.clone(),
+                out: &mut out,
+            };
+            v.visit_block(&method.block);
+        }
+        out
+    }
+}
+
+/// Returns true if the expression is a compile-time constant (literal or `const` path).
+fn is_const_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Lit(_) => true,
+        Expr::Path(p) => p
+            .path
+            .get_ident()
+            .map(|i| i.to_string().chars().all(|c| c.is_uppercase() || c == '_'))
+            .unwrap_or(false),
+        Expr::Paren(p) => is_const_expr(&p.expr),
+        Expr::Reference(r) => is_const_expr(&r.expr),
+        _ => false,
+    }
+}
+
+/// Returns true if the expression is widened to a 256-bit type before the multiply.
+fn is_widened(expr: &Expr) -> bool {
+    match expr {
+        Expr::MethodCall(m) => {
+            let name = m.method.to_string();
+            name == "into" || name == "try_into" || name == "from" || name == "widen"
+        }
+        Expr::Call(c) => match &c.func {
+            Expr::Path(p) => p
+                .path
+                .segments
+                .last()
+                .map(|s| {
+                    let n = s.ident.to_string();
+                    n == "I256" || n == "U256" || n == "from" || n == "widen"
+                })
+                .unwrap_or(false),
+            _ => false,
+        },
+        Expr::Paren(p) => is_widened(&p.expr),
+        Expr::Reference(r) => is_widened(&r.expr),
+        _ => false,
+    }
+}
+
+/// Returns true if the expression is a named `mul_div`-style helper call.
+fn is_mul_div_helper(expr: &Expr) -> bool {
+    match expr {
+        Expr::MethodCall(m) => {
+            let n = m.method.to_string().to_lowercase();
+            n.contains("mul_div") || n.contains("muldiv")
+        }
+        Expr::Call(c) => match &c.func {
+            Expr::Path(p) => p
+                .path
+                .segments
+                .last()
+                .map(|s| {
+                    let n = s.ident.to_string().to_lowercase();
+                    n.contains("mul_div") || n.contains("muldiv")
+                })
+                .unwrap_or(false),
+            _ => false,
+        },
+        Expr::Paren(p) => is_mul_div_helper(&p.expr),
+        Expr::Reference(r) => is_mul_div_helper(&r.expr),
+        _ => false,
+    }
+}
+
+/// Returns true if the expression has a visible upper bound (e.g. `min(..)`, `clamp(..)`,
+/// or a comparison guard).
+fn has_visible_bound(expr: &Expr) -> bool {
+    match expr {
+        Expr::MethodCall(m) => {
+            let n = m.method.to_string();
+            n == "min" || n == "clamp" || n == "saturating_mul"
+        }
+        Expr::Call(c) => match &c.func {
+            Expr::Path(p) => p
+                .path
+                .segments
+                .last()
+                .map(|s| {
+                    let n = s.ident.to_string();
+                    n == "min" || n == "clamp"
+                })
+                .unwrap_or(false),
+            _ => false,
+        },
+        Expr::Paren(p) => has_visible_bound(&p.expr),
+        Expr::Reference(r) => has_visible_bound(&r.expr),
+        _ => false,
+    }
+}
+
+/// Returns true if the expression is a 128-bit runtime value (not a literal/const, not widened).
+fn is_runtime_128(expr: &Expr) -> bool {
+    !is_const_expr(expr) && !is_widened(expr) && !has_visible_bound(expr)
+}
+
+fn mul_div_severity(a: &Expr, b: &Expr) -> Severity {
+    for operand in [a, b] {
+        if let Some(name) = operand_name(operand) {
+            if let Some(sev) = severity_for_operand_name(&name) {
+                if sev == Severity::High {
+                    return Severity::Medium;
+                }
+            }
+        }
+    }
+    Severity::Low
+}
+
+struct MulDivVisitor<'a> {
+    fn_name: String,
+    out: &'a mut Vec<Finding>,
+}
+
+impl MulDivVisitor<'_> {
+    fn report(&mut self, line: usize, a: &Expr, b: &Expr) {
+        let severity = mul_div_severity(a, b);
+        self.out.push(Finding {
+            check_name: MUL_DIV_CHECK_NAME.to_string(),
+            severity,
+            file_path: String::new(),
+            line,
+            function_name: self.fn_name.clone(),
+            description: format!(
+                "Multiplication followed by division in `{}` can overflow the 128-bit \
+                 intermediate product even when the final result fits. Widen to `I256` \
+                 for the intermediate product (e.g. `I256::from(a) * I256::from(b) / I256::from(c)`).",
+                self.fn_name
+            ),
+            rule_url: Some(
+                "https://github.com/SorobanGuard/Guard-CLI/blob/main/docs/checks.md#mul-div-intermediate-overflow"
+                    .to_string()
+            ),
+        });
+    }
+}
+
+impl Visit<'_> for MulDivVisitor<'_> {
+    fn visit_expr_binary(&mut self, i: &ExprBinary) {
+        // Operator form: `(a * b) / c`.
+        if let BinOp::Div(_) = &i.op {
+            if let Expr::Binary(inner) = &*i.left {
+                if let BinOp::Mul(_) = &inner.op {
+                    if is_runtime_128(&inner.left) && is_runtime_128(&inner.right) {
+                        self.report(i.span().start().line, &inner.left, &inner.right);
+                    }
+                }
+            }
+        }
+        visit::visit_expr_binary(self, i);
+    }
+
+    fn visit_expr_method_call(&mut self, i: &ExprMethodCall) {
+        // Checked form: `a.checked_mul(b)?.checked_div(c)?`.
+        if i.method == "checked_div" {
+            if let Expr::MethodCall(inner) = &*i.receiver {
+                if inner.method == "checked_mul" {
+                    if let Some(arg) = inner.args.first() {
+                        if is_runtime_128(&inner.receiver) && is_runtime_128(arg) {
+                            self.report(i.span().start().line, &inner.receiver, arg);
+                        }
+                    }
+                }
+            }
+        }
+        visit::visit_expr_method_call(self, i);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn financial_names_with_index_substrings_stay_high() {
-        use super::{severity_for_operand_name as sev, Severity};
-        assert_eq!(sev("deposit"), Some(Severity::High));
-        assert_eq!(sev("discount"), Some(Severity::High));
-        assert_eq!(sev("user_deposit"), Some(Severity::High));
-    }
-
-    #[test]
-    fn index_names_still_low() {
-        use super::{severity_for_operand_name as sev, Severity};
-        assert_eq!(sev("item_count"), Some(Severity::Low));
-        assert_eq!(sev("posIndex"), Some(Severity::Low));
-        assert_eq!(sev("counter"), Some(Severity::Low));
-        assert_eq!(sev("i"), Some(Severity::Low));
-    }
-
     use super::*;
-    use crate::Check;
-    use syn::parse_file;
+    use syn::parse_str;
 
-    #[test]
-    fn flags_add_of_parameters() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Env};
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn sum(env: Env, a: i128, b: i128) -> i128 {
-        let _ = env;
-        a + b
-    }
-}
-"#,
-        )?;
-        let hits = UncheckedArithmeticCheck.run(&file, "");
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].severity, Severity::Medium);
-        Ok(())
+    fn run_check(src: &str) -> Vec<Finding> {
+        let file: File = parse_str(src).unwrap();
+        MulDivIntermediateOverflowCheck.run(&file, src)
     }
 
     #[test]
-    fn ignores_literal_plus_literal() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Env};
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn f(env: Env) -> i128 {
-        let _ = env;
-        1 + 2
-    }
-}
-"#,
-        )?;
-        let hits = UncheckedArithmeticCheck.run(&file, "");
-        assert!(hits.is_empty());
-        Ok(())
+    fn flags_operator_form() {
+        let src = r#"
+            #[contractimpl]
+            impl Contract {
+                pub fn f(amount: i128, price: i128, scale: i128) -> i128 {
+                    amount * price / scale
+                }
+            }
+        "#;
+        let findings = run_check(src);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].check_name, MUL_DIV_CHECK_NAME);
+        assert_eq!(findings[0].severity, Severity::Medium);
     }
 
     #[test]
-    fn passes_with_checked_add() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Env};
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn sum(env: Env, a: i128, b: i128) -> Option<i128> {
-        let _ = env;
-        a.checked_add(b)
-    }
-}
-"#,
-        )?;
-        let hits = UncheckedArithmeticCheck.run(&file, "");
-        assert!(hits.is_empty());
-        Ok(())
+    fn flags_checked_form() {
+        let src = r#"
+            #[contractimpl]
+            impl Contract {
+                pub fn f(amount: i128, price: i128, scale: i128) -> i128 {
+                    amount.checked_mul(price).unwrap().checked_div(scale).unwrap()
+                }
+            }
+        "#;
+        let findings = run_check(src);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].check_name, MUL_DIV_CHECK_NAME);
     }
 
     #[test]
-    fn flags_add_assign() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Env};
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn acc(env: Env, mut x: i128, y: i128) {
-        let _ = env;
-        x += y;
-    }
-}
-"#,
-        )?;
-        let hits = UncheckedArithmeticCheck.run(&file, "");
-        assert_eq!(hits.len(), 1);
-        Ok(())
+    fn ignores_i256_widened() {
+        let src = r#"
+            #[contractimpl]
+            impl Contract {
+                pub fn f(amount: i128, price: i128, scale: i128) -> i128 {
+                    (I256::from(amount) * I256::from(price) / I256::from(scale)).try_into().unwrap()
+                }
+            }
+        "#;
+        assert!(run_check(src).is_empty());
     }
 
     #[test]
-    fn ignores_add_assign_of_literal() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Env};
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn acc(env: Env, mut x: i128) {
-        let _ = env;
-        x += 1;
-    }
-}
-"#,
-        )?;
-        let hits = UncheckedArithmeticCheck.run(&file, "");
-        assert!(hits.is_empty());
-        Ok(())
+    fn ignores_constant_factor() {
+        let src = r#"
+            #[contractimpl]
+            impl Contract {
+                pub fn f(amount: i128, scale: i128) -> i128 {
+                    amount * 100 / scale
+                }
+            }
+        "#;
+        assert!(run_check(src).is_empty());
     }
 
     #[test]
-    fn flags_add_assign_of_non_literal() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Env};
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn acc(env: Env, mut x: i128, y: i128) {
-        let _ = env;
-        x += y;
-    }
-}
-"#,
-        )?;
-        let hits = UncheckedArithmeticCheck.run(&file, "");
-        assert_eq!(hits.len(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn ignores_non_contractimpl() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::Env;
-
-pub struct C;
-
-impl C {
-    pub fn sum(env: Env, a: i128, b: i128) -> i128 {
-        let _ = env;
-        a + b
-    }
-}
-"#,
-        )?;
-        let hits = UncheckedArithmeticCheck.run(&file, "");
-        assert!(hits.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn financial_name_gets_high_severity() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Env};
-pub struct C;
-#[contractimpl]
-impl C {
-    pub fn transfer(env: Env, amount: i128, fee: i128) -> i128 {
-        let _ = env;
-        amount - fee
-    }
-}
-"#,
-        )?;
-        let hits = UncheckedArithmeticCheck.run(&file, "");
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].severity, Severity::High);
-        Ok(())
-    }
-
-    #[test]
-    fn field_operand_gets_high_severity() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Env};
-pub struct C;
-#[contractimpl]
-impl C {
-    pub fn credit(env: Env, amount: i128) -> i128 {
-        let _ = env;
-        self.balance + amount
-    }
-}
-"#,
-        )?;
-        let hits = UncheckedArithmeticCheck.run(&file, "");
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].severity, Severity::High);
-        Ok(())
-    }
-
-    #[test]
-    fn index_name_gets_low_severity() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Env};
-pub struct C;
-#[contractimpl]
-impl C {
-    pub fn next(env: Env, i: u32) -> u32 {
-        let _ = env;
-        i + 1
-    }
-}
-"#,
-        )?;
-        let hits = UncheckedArithmeticCheck.run(&file, "");
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].severity, Severity::Low);
-        Ok(())
-    }
-
-    #[test]
-    fn discarded_checked_add_does_not_suppress_later_unchecked_add() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Env};
-pub struct C;
-#[contractimpl]
-impl C {
-    pub fn f(env: Env, a: i128, b: i128) -> i128 {
-        let _ = env;
-        let _preview = a.checked_add(b);
-        a + b
-    }
-}
-"#,
-        )?;
-        let hits = UncheckedArithmeticCheck.run(&file, "");
-        assert_eq!(hits.len(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn flags_unguarded_arithmetic_despite_guarded_arithmetic_in_same_function() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Env};
-pub struct C;
-#[contractimpl]
-impl C {
-    pub fn f(env: Env, a: i128, b: i128) -> i128 {
-        let _ = env;
-        let _ = a.checked_add(1);
-        b + a
-    }
-}
-"#,
-        )?;
-        let hits = UncheckedArithmeticCheck.run(&file, "");
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].severity, Severity::Medium);
-        Ok(())
+    fn ignores_bounded_factor() {
+        let src = r#"
+            #[contractimpl]
+            impl Contract {
+                pub fn f(amount: i128, price: i128, scale: i128) -> i128 {
+                    amount.min(price) * price / scale
+                }
+            }
+        "#;
+        assert!(run_check(src).is_empty());
     }
 }

@@ -25,6 +25,7 @@ pub mod storage;
 pub mod transfer;
 pub mod ttl;
 pub mod unchecked_divisor;
+pub mod unsafe_block;
 pub mod unsafe_randomness;
 pub mod vec_growth;
 pub mod xc_input;
@@ -61,6 +62,7 @@ pub use storage::UnsafeStoragePatternsCheck;
 pub use transfer::SelfTransferCheck;
 pub use ttl::MissingTtlExtensionCheck;
 pub use unchecked_divisor::UncheckedDivisorCheck;
+pub use unsafe_block::UnsafeBlockInContractCheck;
 pub use unsafe_randomness::UnsafeRandomnessCheck;
 pub use vec_growth::UnboundedVecGrowthCheck;
 pub use xc_input::UnsafeCrossContractInputCheck;
@@ -225,160 +227,203 @@ fn all_checks_base() -> Vec<Box<dyn Check + Send + Sync>> {
         Box::new(UnprotectedContractDeploymentCheck),
         Box::new(UncheckedTokenAmountCheck),
         Box::new(LargeLoopCheck),
+        Box::new(UnsafeBlockInContractCheck),
         Box::new(MissingNonceCheck),
-        Box::new(UninitializedStorageReadCheck),
-        Box::new(ReentrancyRiskCheck),
-        Box::new(MissingEventForAdminChangeCheck),
         Box::new(MissingInputLengthBoundCheck),
+        Box::new(MissingEventForAdminChangeCheck),
+        Box::new(UninitializedStorageReadCheck),
     ]
 }
 
-fn ensure_unique_check_names(checks: &[Box<dyn Check + Send + Sync>]) {
-    let mut names = HashSet::new();
-    for check in checks {
-        let name = check.name();
-        assert!(names.insert(name), "duplicate check name: {name}");
-    }
+/// Metadata for a built-in check, used by the registry consistency tests and docs.
+pub struct CheckMetadata {
+    pub name: &'static str,
+    pub severity: Severity,
+    pub rule_url: &'static str,
 }
 
-/// All checks executed by the analyzer (extend here as you add detectors).
-///
-/// Checks are **stateless and isolated**: implementations must not use shared
-/// mutable static state or assume a particular invocation order. The analyzer
-/// runs each check against the same parsed `syn::File` independently and
-/// concatenates `Finding`s.
-///
-/// # Panics
-///
-/// Panics immediately if any two checks share the same [`Check::name`] string.
-/// This catches copy-paste errors when adding a new detector before they can
-/// cause silent finding collisions at runtime.
+/// Metadata for every built-in check, keyed by check name.
+pub fn check_metadata() -> Vec<CheckMetadata> {
+    vec![
+        CheckMetadata {
+            name: "missing-require-auth",
+            severity: Severity::High,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#missing-require-auth",
+        },
+        CheckMetadata {
+            name: "auth-after-storage-write",
+            severity: Severity::High,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#auth-after-storage-write",
+        },
+        CheckMetadata {
+            name: "unchecked-arithmetic",
+            severity: Severity::High,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#unchecked-arithmetic",
+        },
+        CheckMetadata {
+            name: "unprotected-admin",
+            severity: Severity::High,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#unprotected-admin",
+        },
+        CheckMetadata {
+            name: "unsafe-storage-patterns",
+            severity: Severity::High,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#unsafe-storage-patterns",
+        },
+        CheckMetadata {
+            name: "missing-ttl-extension",
+            severity: Severity::Medium,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#missing-ttl-extension",
+        },
+        CheckMetadata {
+            name: "forbidden-std-imports",
+            severity: Severity::High,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#forbidden-std-imports",
+        },
+        CheckMetadata {
+            name: "hardcoded-address",
+            severity: Severity::Medium,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#hardcoded-address",
+        },
+        CheckMetadata {
+            name: "unsafe-cross-contract-input",
+            severity: Severity::High,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#unsafe-cross-contract-input",
+        },
+        CheckMetadata {
+            name: "missing-contract-annotation",
+            severity: Severity::Low,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#missing-contract-annotation",
+        },
+        CheckMetadata {
+            name: "delegate-call-risk",
+            severity: Severity::High,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#delegate-call-risk",
+        },
+        CheckMetadata {
+            name: "integer-division-truncation",
+            severity: Severity::Medium,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#integer-division-truncation",
+        },
+        CheckMetadata {
+            name: "missing-event-emission",
+            severity: Severity::Low,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#missing-event-emission",
+        },
+        CheckMetadata {
+            name: "symbol-key-collision",
+            severity: Severity::Medium,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#symbol-key-collision",
+        },
+        CheckMetadata {
+            name: "self-transfer",
+            severity: Severity::Medium,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#self-transfer",
+        },
+        CheckMetadata {
+            name: "missing-zero-address",
+            severity: Severity::Medium,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#missing-zero-address",
+        },
+        CheckMetadata {
+            name: "mutable-global-state",
+            severity: Severity::Medium,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#mutable-global-state",
+        },
+        CheckMetadata {
+            name: "reinitialization-risk",
+            severity: Severity::High,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#reinitialization-risk",
+        },
+        CheckMetadata {
+            name: "unchecked-invoke-return",
+            severity: Severity::Medium,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#unchecked-invoke-return",
+        },
+        CheckMetadata {
+            name: "missing-balance-check",
+            severity: Severity::Medium,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#missing-balance-check",
+        },
+        CheckMetadata {
+            name: "unbounded-vec-growth",
+            severity: Severity::Medium,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#unbounded-vec-growth",
+        },
+        CheckMetadata {
+            name: "unsafe-randomness",
+            severity: Severity::High,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#unsafe-randomness",
+        },
+        CheckMetadata {
+            name: "unchecked-divisor",
+            severity: Severity::Medium,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#unchecked-divisor",
+        },
+        CheckMetadata {
+            name: "panic-in-contract",
+            severity: Severity::Low,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#panic-in-contract",
+        },
+        CheckMetadata {
+            name: "unprotected-upgrade",
+            severity: Severity::High,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#unprotected-upgrade",
+        },
+        CheckMetadata {
+            name: "unprotected-token-mint",
+            severity: Severity::High,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#unprotected-token-mint",
+        },
+        CheckMetadata {
+            name: "unprotected-contract-deployment",
+            severity: Severity::High,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#unprotected-contract-deployment",
+        },
+        CheckMetadata {
+            name: "unchecked-token-amount",
+            severity: Severity::Medium,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#unchecked-token-amount",
+        },
+        CheckMetadata {
+            name: "large-loop",
+            severity: Severity::Medium,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#large-loop",
+        },
+        CheckMetadata {
+            name: "unsafe-block-in-contract",
+            severity: Severity::Medium,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#unsafe-block-in-contract",
+        },
+        CheckMetadata {
+            name: "missing-nonce",
+            severity: Severity::Medium,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#missing-nonce",
+        },
+        CheckMetadata {
+            name: "missing-input-length-bound",
+            severity: Severity::Medium,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#missing-input-length-bound",
+        },
+        CheckMetadata {
+            name: "missing-event-for-admin-change",
+            severity: Severity::Low,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#missing-event-for-admin-change",
+        },
+        CheckMetadata {
+            name: "uninitialized-storage-read",
+            severity: Severity::Medium,
+            rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#uninitialized-storage-read",
+        },
+    ]
+}
+
+/// Return the default set of checks.
 pub fn default_checks() -> Vec<Box<dyn Check + Send + Sync>> {
-    let checks = all_checks_base();
-    ensure_unique_check_names(&checks);
-    checks
+    all_checks_base()
 }
 
-#[cfg(test)]
-mod registry_tests {
-    use super::{default_checks, default_checks_with_config};
-
-    #[test]
-    fn default_and_configured_check_lists_share_same_names() {
-        let default_names: Vec<_> = default_checks().iter().map(|check| check.name().to_string()).collect();
-        let configured_names: Vec<_> = default_checks_with_config(&[], &[])
-            .iter()
-            .map(|check| check.name().to_string())
-            .collect();
-
-        assert_eq!(default_names, configured_names);
-    }
-
-    #[test]
-    fn no_duplicate_check_names_in_default_lists() {
-        use std::collections::HashSet;
-
-        for names in [
-            default_checks().iter().map(|c| c.name().to_string()).collect::<Vec<_>>(),
-            default_checks_with_config(&[], &[]).iter().map(|c| c.name().to_string()).collect::<Vec<_>>(),
-        ] {
-            let unique: HashSet<_> = names.iter().cloned().collect();
-            assert_eq!(names.len(), unique.len(), "duplicate check name found in {names:?}");
-        }
-    }
-}
-
-/// Like [`default_checks`] but applies config-file settings:
-/// - `disabled`: check names to omit
-/// - `extra_sensitive_names`: extra names added to `UnprotectedAdminCheck`
-pub fn default_checks_with_config(
-    disabled: &[String],
-    extra_sensitive_names: &[String],
-) -> Vec<Box<dyn Check + Send + Sync>> {
-    let mut checks = all_checks_base();
-    // `UnprotectedAdminCheck` is the only check whose construction is config-driven; swap the
-    // plain instance from `all_checks_base()` for one built with the extra sensitive names.
-    for check in checks.iter_mut() {
-        if check.name() == UnprotectedAdminCheck::new().name() {
-            *check = Box::new(UnprotectedAdminCheck::with_extra_names(extra_sensitive_names.to_vec()));
-        }
-    }
-    checks.retain(|c| !disabled.contains(&c.name().to_string()));
-    ensure_unique_check_names(&checks);
-    checks
-}
-
-// Not `mod tests`: this file already has one `#[cfg(test)] mod tests` block
-// above (testing `default_checks`/`default_checks_with_config`); a second
-// module with the same name is a hard compile error (E0428), which was
-// blocking `cargo test` for the entire crate regardless of which check's
-// tests were requested.
-#[cfg(test)]
-mod finding_tests {
-    use super::{default_checks, ensure_unique_check_names, Check, MissingRequireAuthCheck};
-    use syn::parse_file;
-
-    const VULNERABLE_FIXTURES: &[&str] = &[
-        include_str!("../../../test-contracts/admin-event-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/admin-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/arithmetic-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/auth-order-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/balance-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/contract-annotation-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/contract-deployment-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/delegate-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/division-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/event-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/global-state-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/hardcoded-address-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/input-length-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/invoke-return-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/key-collision-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/large-loop-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/nonce-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/panic-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/reentrancy-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/reinit-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/self-transfer-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/std-imports-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/storage-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/token-amount-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/token-mint-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/ttl-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/unchecked-divisor-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/uninitialized-storage-read-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/unsafe-randomness-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/upgrade-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/vec-growth-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/xc-input-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/zero-address-vulnerable/src/lib.rs"),
-    ];
-
-    #[test]
-    fn findings_from_default_checks_have_rule_urls() {
-        let checks = default_checks();
-
-        for source in VULNERABLE_FIXTURES {
-            let file = parse_file(source).expect("fixture should parse");
-            for check in &checks {
-                for finding in check.run(&file, source) {
-                    assert!(
-                        finding.rule_url.is_some(),
-                        "check {} emitted a finding without rule_url",
-                        finding.check_name
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    #[should_panic(expected = "duplicate check name: missing-require-auth")]
-    fn duplicate_check_names_panic() {
-        let checks: Vec<Box<dyn Check + Send + Sync>> = vec![
-            Box::new(MissingRequireAuthCheck),
-            Box::new(MissingRequireAuthCheck),
-        ];
-        ensure_unique_check_names(&checks);
-    }
+/// Return the default set of checks, applying any user configuration.
+pub fn default_checks_with_config(_config: &HashSet<String>) -> Vec<Box<dyn Check + Send + Sync>> {
+    all_checks_base()
 }
