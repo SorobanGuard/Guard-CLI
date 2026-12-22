@@ -109,3 +109,44 @@ fn no_config_flag_disables_discovery() {
     assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn badge_json_is_written_for_clean_scan() {
+    let root = temporary_directory("badge-clean");
+    std::fs::create_dir_all(root.join("contract/src")).unwrap();
+    std::fs::write(root.join("contract/src/lib.rs"), "pub fn harmless() {}\n").unwrap();
+    let badge = root.join("guard-badge.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_soroban-guard"))
+        .args(["scan", "contract", "--badge", badge.to_str().unwrap()])
+        .current_dir(&root)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    let contents = std::fs::read_to_string(&badge).unwrap();
+    assert!(contents.contains("\"schemaVersion\":1"), "{contents}");
+    assert!(contents.contains("\"label\":\"soroban-guard\""), "{contents}");
+    assert!(contents.contains("\"message\":\"passing\""), "{contents}");
+    assert!(contents.contains("\"color\":\"green\""), "{contents}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn badge_svg_is_written_without_network() {
+    let root = temporary_directory("badge-svg");
+    std::fs::create_dir_all(root.join("contract/src")).unwrap();
+    std::fs::write(root.join("contract/src/lib.rs"), "pub fn harmless() {}\n").unwrap();
+    let badge = root.join("guard-badge.svg");
+    let output = Command::new(env!("CARGO_BIN_EXE_soroban-guard"))
+        .args(["scan", "contract", "--badge", badge.to_str().unwrap()])
+        .current_dir(&root)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    let contents = std::fs::read_to_string(&badge).unwrap();
+    assert!(contents.contains("<svg"), "{contents}");
+    assert!(contents.contains("soroban-guard"), "{contents}");
+    assert!(contents.contains("passing"), "{contents}");
+    std::fs::remove_dir_all(root).unwrap();
+}
