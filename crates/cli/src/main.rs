@@ -76,6 +76,12 @@ enum Commands {
         /// Cap the number of findings printed to stdout (0 = unlimited, default: 0)
         #[arg(long, value_name = "N", default_value_t = 0)]
         max_findings: usize,
+        /// Load configuration from this explicit soroban-guard.toml path instead of discovering one
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+        /// Do not load any soroban-guard.toml configuration file
+        #[arg(long, conflicts_with = "config")]
+        no_config: bool,
     },
     /// List the checks that are enabled by default
     ListChecks {
@@ -313,6 +319,8 @@ fn main() {
             watch,
             no_clear,
             max_findings,
+            config: explicit_config,
+            no_config,
         } => {
             if no_color || std::env::var_os("NO_COLOR").is_some() {
                 colored::control::set_override(false);
@@ -326,7 +334,11 @@ fn main() {
                 p
             } else {
                 // Try to load soroban-guard.toml from current directory to get default path.
-                let config_for_default = match config::load(&PathBuf::from(".")) {
+                let config_for_default = match config::resolve(
+                    Path::new("."),
+                    explicit_config.as_deref(),
+                    no_config,
+                ) {
                     Ok((c, _)) => c.unwrap_or_default(),
                     Err(e) => {
                         eprintln!("{} {}", "error:".red().bold(), e);
@@ -345,7 +357,7 @@ fn main() {
             };
 
             // Load soroban-guard.toml, searching upward from the scan path.
-            let cfg = match config::load(&scan_path) {
+            let cfg = match config::resolve(&scan_path, explicit_config.as_deref(), no_config) {
                 Ok((c, config_path)) => {
                     if verbose {
                         match &config_path {
@@ -1163,7 +1175,7 @@ fn style_check_name(check_name: &str, severity: Severity) -> String {
     match severity {
         Severity::High => check_name.red().bold().to_string(),
         Severity::Medium => check_name.magenta().to_string(),
-        Severity::Low => check_name.dimmed().to_string(),
+        Severity::Low => check_name.white().dimmed().to_string(),
     }
 }
 
