@@ -271,10 +271,10 @@ fn ttl_fixtures() {
 
 #[test]
 fn input_length_fixtures() {
-    assert_fixture_pair("input-length", "missing-input-length-bound");
+    assert_fixture_pair("input-length", "unbounded-input-length");
 }
 
 #[test]
-fn large_loop_fixtures() {
-    assert_fixture_pair("large-loop", "large-loop");
+fn multisig_threshold_unvalidated_fixtures() {
+    assert_fixture_pair("multisig-threshold-unvalidated", "multisig-threshold-unvalidated");
 }
