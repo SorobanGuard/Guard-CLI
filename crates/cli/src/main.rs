@@ -4,7 +4,9 @@ use clap::{ArgGroup, CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, Shell};
 use colored::Colorize;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
-use soroban_guard_analyzer::{is_ignored_path, scan_directory_with_checks, ScanError};
+use soroban_guard_analyzer::{
+    is_ignored_path, scan_directory_with_checks, BlockSuppressionReport, ScanError,
+};
 use soroban_guard_checks::{default_checks, default_checks_with_config, Finding, Severity};
 use std::collections::HashSet;
 use std::fs;
@@ -137,6 +139,14 @@ fn run_scan(
 ) -> i32 {
     match scan_directory_with_checks(&opts.path, &opts.exclude, &opts.includes, active_checks) {
         Ok((results, files_scanned, files_skipped, _check_panics)) => {
+            let block_reports: Vec<(String, BlockSuppressionReport)> = results
+                .iter()
+                .flat_map(|r| {
+                    r.suppressed_blocks
+                        .iter()
+                        .map(move |b| (r.file_path.clone(), b.clone()))
+                })
+                .collect();
             let findings: Vec<Finding> = results.into_iter().flat_map(|r| r.findings).collect();
             let should_fail = findings.iter().any(|f| f.severity <= opts.fail_threshold);
 
@@ -195,6 +205,20 @@ fn run_scan(
                 eprintln!("Scanned {} file(s).", files_scanned);
                 if files_skipped > 0 {
                     eprintln!("Skipped {} generated file(s) from analysis.", files_skipped);
+                }
+                if !block_reports.is_empty() {
+                    eprintln!("Block-level suppressions:");
+                    for (file, report) in &block_reports {
+                        eprintln!(
+                            "  {}: {} (lines {}-{}) hid {} finding(s) for {}",
+                            file,
+                            report.target,
+                            report.start_line,
+                            report.end_line,
+                            report.hidden_findings,
+                            report.checks.join(", ")
+                        );
+                    }
                 }
             }
 

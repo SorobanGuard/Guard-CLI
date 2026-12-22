@@ -96,35 +96,54 @@ Use an inline suppression comment when a finding is intentional and should be ig
 let result = a + b;
 ```
 
-Rules:
-
-- The comment attaches to the next line of real code. Blank lines, `//` / `///` / `//!`
-  comments, and `#[...]` attribute lines between the annotation and its target are skipped,
-  so this suppresses `set_fee` as expected:
-
-  ```rust
-  // soroban-guard: allow(missing-event-emission)
-  /// Updates the fee schedule.
-  #[allow(dead_code)]
-  pub fn set_fee(env: Env, bps: u32) { /* ... */ }
-  ```
-
-- If the first line of real code below the annotation is a `#[contractimpl]` method, the
-  suppression is function-scoped; otherwise it applies to that single line.
-- The check name inside `allow(...)` must exactly match the check's `name()` value.
-- Multiple checks can be suppressed with a comma-separated list:
-  `// soroban-guard: allow(delegate-call-risk, missing-event-emission)`
-
-Place the same annotation immediately above a function declaration to suppress that check for all findings reported in that function:
+The annotation resolves to the next statement or item below it. Blank lines,
+`//` / `///` / `//!` comments, and attribute lines between the annotation and its
+target are skipped, so this suppresses `set_fee` as expected:
 
 ```rust
-// soroban-guard: allow(missing-require-auth)
-pub fn bootstrap(env: Env) {
-    env.storage().instance().set(&KEY, &1u32);
+// soroban-guard: allow(missing-event-emission)
+/// Updates the fee schedule.
+#[allow(dead_code)]
+pub fn set_fee(env: Env, bps: u32) { /* ... */ }
+```
+
+There are three suppression scopes:
+
+| Scope | Target | Coverage |
+|---|---|---|
+| Statement | the next statement or non-method item | that target's line |
+| Method | a `#[contractimpl]` method | every finding in that method |
+| Block | an `impl` block or `mod name { .. }` | every line in that block |
+
+A block-level suppression works with attributes and doc comments between the
+comment and the block, and covers every method in the block. Other `impl`
+blocks of the same type are not affected:
+
+```rust
+// soroban-guard: allow(missing-event-emission)
+#[contractimpl]
+impl C {
+    pub fn a(env: Env) { /* suppressed */ }
+}
+
+// A second impl block for C without the comment is still reported.
+#[contractimpl]
+impl C {
+    pub fn b(env: Env) { /* still reported */ }
 }
 ```
 
-Function-level suppressions are scoped to the specific `#[contractimpl]` block the annotation sits above — if two different contract types in the same file both define a same-named method (e.g. two `set_owner`), suppressing one does not suppress the other.
+Method-level suppressions are scoped to the specific `#[contractimpl]` block
+the annotation sits above — if two different contract types in the same file
+both define a same-named method (e.g. two `set_owner`), suppressing one does not
+suppress the other.
+
+With `--verbose`, the scanner prints how many findings each block-level
+suppression hid, so a broad suppression stays visible.
+
+- The check name inside `allow(...)` must exactly match the check's `name()` value.
+- Multiple checks can be suppressed with a comma-separated list:
+  `// soroban-guard: allow(delegate-call-risk, missing-event-emission)`
 
 Use suppressions for reviewed false positives only. Prefer fixing the code when the finding identifies a real deployability or security problem.
 
