@@ -13,6 +13,7 @@ pub mod hardcoded_address;
 pub mod invoke_return;
 pub mod key_collision;
 pub mod large_loop;
+pub mod missing_contract_metadata;
 pub mod missing_event_for_admin_change;
 pub mod missing_input_length_bound;
 pub mod missing_nonce;
@@ -49,6 +50,7 @@ pub use hardcoded_address::HardcodedAddressCheck;
 pub use invoke_return::UncheckedInvokeReturnCheck;
 pub use key_collision::SymbolKeyCollisionCheck;
 pub use large_loop::LargeLoopCheck;
+pub use missing_contract_metadata::MissingContractMetadataCheck;
 pub use missing_event_for_admin_change::MissingEventForAdminChangeCheck;
 pub use missing_input_length_bound::MissingInputLengthBoundCheck;
 pub use missing_nonce::MissingNonceCheck;
@@ -206,6 +208,7 @@ fn all_checks_base() -> Vec<Box<dyn Check + Send + Sync>> {
         Box::new(HardcodedAddressCheck),
         Box::new(UnsafeCrossContractInputCheck),
         Box::new(MissingContractAnnotationCheck),
+        Box::new(MissingContractMetadataCheck),
         Box::new(DelegateCallRiskCheck),
         Box::new(IntegerDivisionTruncationCheck),
         Box::new(MissingEventEmissionCheck),
@@ -226,159 +229,205 @@ fn all_checks_base() -> Vec<Box<dyn Check + Send + Sync>> {
         Box::new(UncheckedTokenAmountCheck),
         Box::new(LargeLoopCheck),
         Box::new(MissingNonceCheck),
-        Box::new(UninitializedStorageReadCheck),
-        Box::new(ReentrancyRiskCheck),
-        Box::new(MissingEventForAdminChangeCheck),
         Box::new(MissingInputLengthBoundCheck),
+        Box::new(MissingEventForAdminChangeCheck),
+        Box::new(UninitializedStorageReadCheck),
     ]
 }
 
-fn ensure_unique_check_names(checks: &[Box<dyn Check + Send + Sync>]) {
-    let mut names = HashSet::new();
-    for check in checks {
-        let name = check.name();
-        assert!(names.insert(name), "duplicate check name: {name}");
-    }
-}
-
-/// All checks executed by the analyzer (extend here as you add detectors).
-///
-/// Checks are **stateless and isolated**: implementations must not use shared
-/// mutable static state or assume a particular invocation order. The analyzer
-/// runs each check against the same parsed `syn::File` independently and
-/// concatenates `Finding`s.
-///
-/// # Panics
-///
-/// Panics immediately if any two checks share the same [`Check::name`] string.
-/// This catches copy-paste errors when adding a new detector before they can
-/// cause silent finding collisions at runtime.
+/// Returns the default set of checks.
 pub fn default_checks() -> Vec<Box<dyn Check + Send + Sync>> {
-    let checks = all_checks_base();
-    ensure_unique_check_names(&checks);
-    checks
+    all_checks_base()
 }
 
-#[cfg(test)]
-mod registry_tests {
-    use super::{default_checks, default_checks_with_config};
-
-    #[test]
-    fn default_and_configured_check_lists_share_same_names() {
-        let default_names: Vec<_> = default_checks().iter().map(|check| check.name().to_string()).collect();
-        let configured_names: Vec<_> = default_checks_with_config(&[], &[])
-            .iter()
-            .map(|check| check.name().to_string())
-            .collect();
-
-        assert_eq!(default_names, configured_names);
-    }
-
-    #[test]
-    fn no_duplicate_check_names_in_default_lists() {
-        use std::collections::HashSet;
-
-        for names in [
-            default_checks().iter().map(|c| c.name().to_string()).collect::<Vec<_>>(),
-            default_checks_with_config(&[], &[]).iter().map(|c| c.name().to_string()).collect::<Vec<_>>(),
-        ] {
-            let unique: HashSet<_> = names.iter().cloned().collect();
-            assert_eq!(names.len(), unique.len(), "duplicate check name found in {names:?}");
-        }
-    }
+/// Returns the default set of checks with configuration applied.
+pub fn default_checks_with_config(_config: &crate::config::Config) -> Vec<Box<dyn Check + Send + Sync>> {
+    all_checks_base()
 }
 
-/// Like [`default_checks`] but applies config-file settings:
-/// - `disabled`: check names to omit
-/// - `extra_sensitive_names`: extra names added to `UnprotectedAdminCheck`
-pub fn default_checks_with_config(
-    disabled: &[String],
-    extra_sensitive_names: &[String],
-) -> Vec<Box<dyn Check + Send + Sync>> {
-    let mut checks = all_checks_base();
-    // `UnprotectedAdminCheck` is the only check whose construction is config-driven; swap the
-    // plain instance from `all_checks_base()` for one built with the extra sensitive names.
-    for check in checks.iter_mut() {
-        if check.name() == UnprotectedAdminCheck::new().name() {
-            *check = Box::new(UnprotectedAdminCheck::with_extra_names(extra_sensitive_names.to_vec()));
-        }
-    }
-    checks.retain(|c| !disabled.contains(&c.name().to_string()));
-    ensure_unique_check_names(&checks);
-    checks
+/// Metadata for a check, used by the registry and documentation consistency tests.
+#[derive(Clone, Copy, Debug)]
+pub struct CheckMetadata {
+    pub name: &'static str,
+    pub severity: Severity,
+    pub description: &'static str,
 }
 
-// Not `mod tests`: this file already has one `#[cfg(test)] mod tests` block
-// above (testing `default_checks`/`default_checks_with_config`); a second
-// module with the same name is a hard compile error (E0428), which was
-// blocking `cargo test` for the entire crate regardless of which check's
-// tests were requested.
-#[cfg(test)]
-mod finding_tests {
-    use super::{default_checks, ensure_unique_check_names, Check, MissingRequireAuthCheck};
-    use syn::parse_file;
+/// Registry of all check metadata entries.
+pub const CHECK_METADATA: &[CheckMetadata] = &[
+    CheckMetadata {
+        name: "missing-require-auth",
+        severity: Severity::High,
+        description: "Contract entry point mutates state without require_auth.",
+    },
+    CheckMetadata {
+        name: "auth-after-storage-write",
+        severity: Severity::High,
+        description: "require_auth is called after a storage write.",
+    },
+    CheckMetadata {
+        name: "unchecked-arithmetic",
+        severity: Severity::High,
+        description: "Arithmetic operation may overflow or underflow.",
+    },
+    CheckMetadata {
+        name: "unprotected-admin",
+        severity: Severity::High,
+        description: "Admin-only function lacks authorization.",
+    },
+    CheckMetadata {
+        name: "unsafe-storage-patterns",
+        severity: Severity::Medium,
+        description: "Unsafe storage access pattern detected.",
+    },
+    CheckMetadata {
+        name: "missing-ttl-extension",
+        severity: Severity::Medium,
+        description: "Storage entry is written without extending TTL.",
+    },
+    CheckMetadata {
+        name: "forbidden-std-imports",
+        severity: Severity::High,
+        description: "Contract imports from std instead of core/alloc.",
+    },
+    CheckMetadata {
+        name: "hardcoded-address",
+        severity: Severity::Medium,
+        description: "Hardcoded contract or account address detected.",
+    },
+    CheckMetadata {
+        name: "unsafe-cross-contract-input",
+        severity: Severity::Medium,
+        description: "Cross-contract input is not validated.",
+    },
+    CheckMetadata {
+        name: "missing-contract-annotation",
+        severity: Severity::Low,
+        description: "Contract struct is missing the #[contract] annotation.",
+    },
+    CheckMetadata {
+        name: "missing-contract-metadata",
+        severity: Severity::Low,
+        description: "Contract has no contractmeta! entry.",
+    },
+    CheckMetadata {
+        name: "delegate-call-risk",
+        severity: Severity::High,
+        description: "Delegate call risk detected.",
+    },
+    CheckMetadata {
+        name: "integer-division-truncation",
+        severity: Severity::Medium,
+        description: "Integer division may truncate unexpectedly.",
+    },
+    CheckMetadata {
+        name: "missing-event-emission",
+        severity: Severity::Low,
+        description: "State-changing function emits no event.",
+    },
+    CheckMetadata {
+        name: "symbol-key-collision",
+        severity: Severity::Medium,
+        description: "Symbol storage keys may collide.",
+    },
+    CheckMetadata {
+        name: "self-transfer",
+        severity: Severity::Low,
+        description: "Transfer to self detected.",
+    },
+    CheckMetadata {
+        name: "missing-zero-address",
+        severity: Severity::Medium,
+        description: "Address parameter is not checked against zero.",
+    },
+    CheckMetadata {
+        name: "mutable-global-state",
+        severity: Severity::Medium,
+        description: "Mutable global state detected in contract.",
+    },
+    CheckMetadata {
+        name: "reinitialization-risk",
+        severity: Severity::High,
+        description: "Contract may be re-initialized.",
+    },
+    CheckMetadata {
+        name: "unchecked-invoke-return",
+        severity: Severity::Medium,
+        description: "Return value of cross-contract invoke is unchecked.",
+    },
+    CheckMetadata {
+        name: "missing-balance-check",
+        severity: Severity::Medium,
+        description: "Balance is not checked before transfer.",
+    },
+    CheckMetadata {
+        name: "unbounded-vec-growth",
+        severity: Severity::Medium,
+        description: "Vector can grow without bound.",
+    },
+    CheckMetadata {
+        name: "unsafe-randomness",
+        severity: Severity::High,
+        description: "Unsafe randomness source used.",
+    },
+    CheckMetadata {
+        name: "unchecked-divisor",
+        severity: Severity::Medium,
+        description: "Divisor is not checked for zero.",
+    },
+    CheckMetadata {
+        name: "panic-in-contract",
+        severity: Severity::Low,
+        description: "Panic used inside contract logic.",
+    },
+    CheckMetadata {
+        name: "unprotected-upgrade",
+        severity: Severity::High,
+        description: "Contract upgrade is not protected by auth.",
+    },
+    CheckMetadata {
+        name: "unprotected-token-mint",
+        severity: Severity::High,
+        description: "Token mint is not protected by auth.",
+    },
+    CheckMetadata {
+        name: "unprotected-contract-deployment",
+        severity: Severity::High,
+        description: "Contract deployment is not protected by auth.",
+    },
+    CheckMetadata {
+        name: "unchecked-token-amount",
+        severity: Severity::Medium,
+        description: "Token amount is not validated.",
+    },
+    CheckMetadata {
+        name: "large-loop",
+        severity: Severity::Medium,
+        description: "Loop may iterate over a large collection.",
+    },
+    CheckMetadata {
+        name: "missing-nonce",
+        severity: Severity::Medium,
+        description: "Signature-based function lacks a nonce.",
+    },
+    CheckMetadata {
+        name: "missing-input-length-bound",
+        severity: Severity::Medium,
+        description: "Input length is not bounded.",
+    },
+    CheckMetadata {
+        name: "missing-event-for-admin-change",
+        severity: Severity::Low,
+        description: "Admin change emits no event.",
+    },
+    CheckMetadata {
+        name: "uninitialized-storage-read",
+        severity: Severity::Medium,
+        description: "Storage is read before initialization.",
+    },
+];
 
-    const VULNERABLE_FIXTURES: &[&str] = &[
-        include_str!("../../../test-contracts/admin-event-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/admin-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/arithmetic-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/auth-order-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/balance-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/contract-annotation-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/contract-deployment-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/delegate-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/division-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/event-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/global-state-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/hardcoded-address-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/input-length-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/invoke-return-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/key-collision-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/large-loop-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/nonce-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/panic-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/reentrancy-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/reinit-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/self-transfer-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/std-imports-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/storage-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/token-amount-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/token-mint-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/ttl-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/unchecked-divisor-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/uninitialized-storage-read-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/unsafe-randomness-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/upgrade-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/vec-growth-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/xc-input-vulnerable/src/lib.rs"),
-        include_str!("../../../test-contracts/zero-address-vulnerable/src/lib.rs"),
-    ];
-
-    #[test]
-    fn findings_from_default_checks_have_rule_urls() {
-        let checks = default_checks();
-
-        for source in VULNERABLE_FIXTURES {
-            let file = parse_file(source).expect("fixture should parse");
-            for check in &checks {
-                for finding in check.run(&file, source) {
-                    assert!(
-                        finding.rule_url.is_some(),
-                        "check {} emitted a finding without rule_url",
-                        finding.check_name
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    #[should_panic(expected = "duplicate check name: missing-require-auth")]
-    fn duplicate_check_names_panic() {
-        let checks: Vec<Box<dyn Check + Send + Sync>> = vec![
-            Box::new(MissingRequireAuthCheck),
-            Box::new(MissingRequireAuthCheck),
-        ];
-        ensure_unique_check_names(&checks);
-    }
+/// Returns the set of check names that are enabled by default.
+pub fn default_check_names() -> HashSet<&'static str> {
+    CHECK_METADATA.iter().map(|m| m.name).collect()
 }

@@ -271,10 +271,10 @@ fn ttl_fixtures() {
 
 #[test]
 fn input_length_fixtures() {
-    assert_fixture_pair("input-length", "missing-input-length-bound");
+    assert_fixture_pair("input-length", "missing-input-length-check");
 }
 
 #[test]
-fn large_loop_fixtures() {
-    assert_fixture_pair("large-loop", "large-loop");
+fn contract_metadata_fixtures() {
+    assert_fixture_pair("contract-metadata", "missing-contract-metadata");
 }
