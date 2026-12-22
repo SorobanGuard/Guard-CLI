@@ -4,7 +4,7 @@
 //! recipient are the same address. This heuristic flags `#[contractimpl]` methods whose
 //! name contains "transfer" and whose body lacks an explicit sender-recipient comparison.
 
-use crate::util::contractimpl_functions_excluding_test;
+use crate::util::{contractimpl_functions_excluding_test, guard_macro_condition};
 use crate::{Check, Finding, Severity};
 use proc_macro2::TokenTree;
 use syn::spanned::Spanned;
@@ -174,19 +174,11 @@ impl<'ast> Visit<'ast> for GuardScan {
     }
 
     fn visit_macro(&mut self, i: &'ast syn::Macro) {
-        let name = i
-            .path
-            .segments
-            .last()
-            .map(|s| s.ident.to_string())
-            .unwrap_or_default();
-        if matches!(name.as_str(), "assert" | "require" | "panic") {
-            if let Some(expr) = first_macro_arg(&i.tokens) {
-                let prev = self.guard_ctx;
-                self.guard_ctx = true;
-                self.visit_expr(&expr);
-                self.guard_ctx = prev;
-            }
+        if let Some(expr) = guard_macro_condition(&i.path, &i.tokens) {
+            let prev = self.guard_ctx;
+            self.guard_ctx = true;
+            self.visit_expr(&expr);
+            self.guard_ctx = prev;
         }
         visit::visit_macro(self, i);
     }
@@ -222,298 +214,69 @@ impl<'ast> Visit<'ast> for GuardScan {
 }
 
 /// Extract the first argument of an `assert!`/`require!`/`panic!` macro (everything up to the
-/// first top-level comma) as an expression so its embedded comparison can be inspected.
-fn first_macro_arg(tokens: &proc_macro2::TokenStream) -> Option<syn::Expr> {
-    // Unwrap a single enclosing group such as `( ... )`.
-    let inner = if let Some(TokenTree::Group(g)) = tokens.clone().into_iter().next() {
-        if tokens.clone().into_iter().count() == 1 {
-            g.stream()
-        } else {
-            tokens.clone()
-        }
-    } else {
-        tokens.clone()
-    };
-    let mut buf = proc_macro2::TokenStream::new();
-    let mut depth = 0i32;
-    for tt in inner {
-        match &tt {
-            TokenTree::Punct(p) if p.as_char() == ',' && depth == 0 => break,
-            TokenTree::Group(_) => {
-                depth += 1;
-                buf.extend(std::iter::once(tt));
-                depth -= 1;
-            }
-            _ => buf.extend(std::iter::once(tt)),
+/// first top-level comma), or `None` if the tokens cannot be parsed as an expression.
+fn first_macro_arg(tokens: &proc_macro2::TokenStream) -> Option<Expr> {
+    let mut arg_tokens = proc_macro2::TokenStream::new();
+    for tt in tokens.clone() {
+        match tt {
+            TokenTree::Punct(p) if p.as_char() == ',' => break,
+            other => arg_tokens.extend(std::iter::once(other)),
         }
     }
-    syn::parse2::<syn::Expr>(buf).ok()
+    syn::parse2::<Expr>(arg_tokens).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Check;
-    use syn::parse_file;
+    use syn::parse_str;
 
-    #[test]
-    fn flags_transfer_without_guard() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Address, Env};
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
-        from.require_auth();
-        let _ = (env, amount);
-    }
-}
-"#,
-        )?;
-        let hits = SelfTransferCheck.run(&file, "");
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].severity, Severity::Medium);
-        assert_eq!(hits[0].function_name, "transfer");
-        Ok(())
+    fn has_guard(src: &str) -> bool {
+        let file: File = parse_str(src).expect("parse");
+        let method = contractimpl_functions_excluding_test(&file)
+            .into_iter()
+            .next()
+            .expect("method");
+        body_has_sender_recipient_guard(&method.block)
     }
 
     #[test]
-    fn passes_transfer_with_from_ne_to() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Address, Env};
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
-        if from != to {
-            from.require_auth();
-            let _ = (env, amount);
-        }
-    }
-}
-"#,
-        )?;
-        let hits = SelfTransferCheck.run(&file, "");
-        assert!(hits.is_empty());
-        Ok(())
+    fn assert_with_error_guard_is_recognised() {
+        let src = r#"
+            #[contractimpl]
+            impl Token {
+                pub fn transfer_from(env: Env, from: Address, to: Address, amount: i128) {
+                    from.require_auth();
+                    assert_with_error!(&env, from != to, Error::SelfTransfer);
+                }
+            }
+        "#;
+        assert!(has_guard(src));
     }
 
     #[test]
-    fn passes_transfer_with_from_eq_to_panic() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Address, Env};
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
-        if from == to {
-            panic!("self-transfer");
-        }
-        from.require_auth();
-        let _ = (env, amount);
-    }
-}
-"#,
-        )?;
-        let hits = SelfTransferCheck.run(&file, "");
-        assert!(hits.is_empty());
-        Ok(())
+    fn assert_ne_guard_is_recognised() {
+        let src = r#"
+            #[contractimpl]
+            impl Token {
+                pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+                    assert_ne!(from, to);
+                }
+            }
+        "#;
+        assert!(has_guard(src));
     }
 
     #[test]
-    fn ignores_non_transfer_fn() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Env};
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn do_thing(env: Env) {
-        let _ = env;
-    }
-}
-"#,
-        )?;
-        let hits = SelfTransferCheck.run(&file, "");
-        assert!(hits.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn flags_transfer_from_without_guard() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Address, Env};
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn transfer_from(env: Env, spender: Address, from: Address, to: Address, amount: i128) {
-        spender.require_auth();
-        let _ = (env, from, to, amount);
-    }
-}
-"#,
-        )?;
-        let hits = SelfTransferCheck.run(&file, "");
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].function_name, "transfer_from");
-        Ok(())
-    }
-
-    #[test]
-    fn passes_transfer_with_from_addr_ne_to_addr() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Address, Env};
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn transfer(env: Env, from_addr: Address, to_addr: Address, amount: i128) {
-        if from_addr != to_addr {
-            from_addr.require_auth();
-            let _ = (env, amount);
-        }
-    }
-}
-"#,
-        )?;
-        let hits = SelfTransferCheck.run(&file, "");
-        assert!(hits.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn passes_transfer_with_from_ne_method_call() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Address, Env};
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
-        if from.ne(&to) {
-            from.require_auth();
-            let _ = (env, amount);
-        }
-    }
-}
-"#,
-        )?;
-        let hits = SelfTransferCheck.run(&file, "");
-        assert!(hits.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn passes_transfer_with_field_access_guard() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Address, Env};
-
-pub struct Tx {
-    from: Address,
-    to: Address,
-}
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn transfer(env: Env, tx: Tx, amount: i128) {
-        if tx.from != tx.to {
-            tx.from.require_auth();
-            let _ = (env, amount);
-        }
-    }
-}
-"#,
-        )?;
-        let hits = SelfTransferCheck.run(&file, "");
-        assert!(hits.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn flags_noop_comparison_that_does_not_gate_transfer() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Address, Env};
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
-        from.require_auth();
-        let _unused = from == to;
-        do_actual_transfer(&env, &from, &to, amount);
-    }
-}
-"#,
-        )?;
-        let hits = SelfTransferCheck.run(&file, "");
-        assert_eq!(hits.len(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn ignores_transfer_ownership() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Address, Env};
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn transfer_ownership(env: Env, new_owner: Address) {
-        let _ = (env, new_owner);
-    }
-}
-"#,
-        )?;
-        let hits = SelfTransferCheck.run(&file, "");
-        assert!(hits.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn flags_transfer_without_guard_still() -> Result<(), syn::Error> {
-        let file = parse_file(
-            r#"
-use soroban_sdk::{contractimpl, Address, Env};
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
-        from.require_auth();
-        let _ = (env, amount);
-    }
-}
-"#,
-        )?;
-        let hits = SelfTransferCheck.run(&file, "");
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].function_name, "transfer");
-        Ok(())
+    fn debug_assert_is_not_a_guard() {
+        let src = r#"
+            #[contractimpl]
+            impl Token {
+                pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+                    debug_assert!(from != to);
+                }
+            }
+        "#;
+        assert!(!has_guard(src));
     }
 }

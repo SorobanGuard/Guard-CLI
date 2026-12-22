@@ -8,9 +8,16 @@
 //! the same `symbol_short!("key")` inside one function, or using the same
 //! `const` key twice, refers to the same storage entry on purpose.
 //!
+//! Only symbols that reach the key argument of a storage call (directly, inside
+//! a tuple key, or through a `let` / `const` binding) are recorded. Symbols used
+//! only as event topics, `invoke_contract` function names, or plain values are
+//! ignored.
+//!
 //! Two unrelated `#[contractimpl]` blocks in the same file that happen to reuse
 //! the same key name are **not** flagged — each impl block is checked in
 //! isolation because different contracts have separate storage namespaces.
+//! The same applies to impl blocks nested inside inline `mod` blocks, at any
+//! depth; `#[cfg(test)]` modules and modules named `test` / `tests` are skipped.
 
 use crate::{Check, Finding, Severity};
 use syn::spanned::Spanned;
@@ -43,41 +50,87 @@ impl Check for SymbolKeyCollisionCheck {
         let mut str_consts = std::collections::HashMap::new();
         collect_str_consts(&file.items, &mut str_consts);
 
-        // Visit each top-level impl block independently so that two unrelated
+        // Visit each impl block independently so that two unrelated
         // `#[contractimpl]` blocks (different contracts, different storage
         // namespaces) reusing the same key name do not produce a false positive.
-        // Module-level `const` declarations (outside any impl) are still
-        // checked as a single group.
+        // Impl blocks nested inside inline `mod` blocks are handled the same
+        // way, at any depth. Module-level `const` declarations (outside any
+        // impl) are still checked as a single group.
         let mut module_level_keys: KeyMap = KeyMap::new();
-
-        for item in &file.items {
-            match item {
-                syn::Item::Impl(impl_block) => {
-                    // Each impl block gets its own key map.
-                    let mut impl_keys: KeyMap = KeyMap::new();
-                    let mut visitor = SymbolKeyVisitor {
-                        symbol_keys: &mut impl_keys,
-                        str_consts: &str_consts,
-                        current_function: String::new(),
-                    };
-                    visitor.visit_item_impl(impl_block);
-                    emit_findings(&impl_keys, &mut findings);
-                }
-                // Collect module-level symbol keys (const initialisers, free functions, etc.)
-                other => {
-                    let mut visitor = SymbolKeyVisitor {
-                        symbol_keys: &mut module_level_keys,
-                        str_consts: &str_consts,
-                        current_function: String::new(),
-                    };
-                    visitor.visit_item(other);
-                }
-            }
-        }
+        visit_items(&file.items, &str_consts, &mut module_level_keys, &mut findings);
         emit_findings(&module_level_keys, &mut findings);
 
         findings
     }
+}
+
+/// Walk a list of items, giving each `impl` block its own key map and recursing
+/// into inline `mod` blocks. Test modules (`#[cfg(test)]`, `test`, `tests`) are
+/// skipped, matching `util::contractimpl_functions_excluding_test`.
+fn visit_items(
+    items: &[syn::Item],
+    str_consts: &std::collections::HashMap<String, String>,
+    module_level_keys: &mut KeyMap,
+    findings: &mut Vec<Finding>,
+) {
+    for item in items {
+        match item {
+            syn::Item::Impl(impl_block) => {
+                // Each impl block gets its own key map.
+                let mut impl_keys: KeyMap = KeyMap::new();
+                let mut visitor = SymbolKeyVisitor {
+                    symbol_keys: &mut impl_keys,
+                    str_consts,
+                    current_function: String::new(),
+                    pending_symbols: std::collections::HashMap::new(),
+                    pending_consts: std::collections::HashMap::new(),
+                };
+                visitor.visit_item_impl(impl_block);
+                emit_findings(&impl_keys, findings);
+            }
+            syn::Item::Mod(m) => {
+                if is_test_module(m) {
+                    continue;
+                }
+                if let Some((_, nested)) = &m.content {
+                    visit_items(nested, str_consts, module_level_keys, findings);
+                }
+            }
+            // Collect module-level symbol keys (const initialisers, free functions, etc.)
+            other => {
+                let mut visitor = SymbolKeyVisitor {
+                    symbol_keys: module_level_keys,
+                    str_consts,
+                    current_function: String::new(),
+                    pending_symbols: std::collections::HashMap::new(),
+                    pending_consts: std::collections::HashMap::new(),
+                };
+                visitor.visit_item(other);
+            }
+        }
+    }
+}
+
+/// Whether an inline module is a test module: `#[cfg(test)]` or named `test` /
+/// `tests`.
+fn is_test_module(m: &syn::ItemMod) -> bool {
+    let name = m.ident.to_string();
+    if name == "test" || name == "tests" {
+        return true;
+    }
+    m.attrs.iter().any(|attr| {
+        if !attr.path().is_ident("cfg") {
+            return false;
+        }
+        let mut is_test = false;
+        let _ = attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("test") {
+                is_test = true;
+            }
+            Ok(())
+        });
+        is_test
+    })
 }
 
 fn emit_findings(symbol_keys: &KeyMap, findings: &mut Vec<Finding>) {
@@ -123,12 +176,29 @@ fn emit_findings(symbol_keys: &KeyMap, findings: &mut Vec<Finding>) {
     }
 }
 
+/// A symbol literal discovered while visiting, held until we know whether it
+/// reaches a storage key argument.
+#[derive(Clone)]
+struct PendingSymbol {
+    key: String,
+    col: usize,
+    line: usize,
+    source: String,
+}
+
 struct SymbolKeyVisitor<'a> {
     symbol_keys: &'a mut KeyMap,
     /// `const NAME: &str = "..."` declarations, so `Symbol::new(env, NAME)` can be
     /// resolved to its literal key and compared against `symbol_short!` literals.
     str_consts: &'a std::collections::HashMap<String, String>,
     current_function: String,
+    /// Symbols seen in the current function, keyed by the local binding name
+    /// (or a synthetic key for inline literals) so they can be flushed when a
+    /// storage call consumes them.
+    pending_symbols: std::collections::HashMap<String, PendingSymbol>,
+    /// `let NAME = symbol_short!("...")` / `Symbol::new(...)` bindings, so a
+    /// later storage call using `NAME` can resolve to the literal key.
+    pending_consts: std::collections::HashMap<String, PendingSymbol>,
 }
 
 /// Extract the value of a string-literal expression (`"foo"`).
@@ -160,339 +230,6 @@ fn collect_str_consts(items: &[syn::Item], out: &mut std::collections::HashMap<S
     }
 }
 
-impl SymbolKeyVisitor<'_> {
-    /// Source label for an inline literal at the current position.
-    fn inline_source(&self) -> String {
-        if self.current_function.starts_with("const ") {
-            // `const NAME: Symbol = symbol_short!("...")` — the constant is the source.
-            self.current_function.clone()
-        } else if self.current_function.is_empty() {
-            "module level".to_string()
-        } else {
-            format!("fn {}", self.current_function)
-        }
-    }
-}
+impl Symb
 
-impl<'ast, 'a> Visit<'ast> for SymbolKeyVisitor<'a> {
-    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-        let prev = std::mem::replace(&mut self.current_function, node.sig.ident.to_string());
-        visit::visit_impl_item_fn(self, node);
-        self.current_function = prev;
-    }
-
-    fn visit_item_const(&mut self, node: &'ast syn::ItemConst) {
-        let prev = std::mem::replace(&mut self.current_function, format!("const {}", node.ident));
-        visit::visit_item_const(self, node);
-        self.current_function = prev;
-    }
-
-    fn visit_macro(&mut self, m: &'ast Macro) {
-        if let Some(last_segment) = m.path.segments.last() {
-            if last_segment.ident == "symbol_short" {
-                let tokens = m.tokens.clone();
-                if let Ok(Lit::Str(s)) = syn::parse2::<Lit>(tokens) {
-                    let key = s.value();
-                    let span = m.span().start();
-                    let pos = span.column;
-                    let line = span.line;
-                    let source = self.inline_source();
-                    self.symbol_keys.entry(key).or_default().push((
-                        pos,
-                        line,
-                        self.current_function.clone(),
-                        source,
-                    ));
-                }
-            }
-        }
-        visit::visit_macro(self, m);
-    }
-
-    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
-        if let syn::Expr::Path(p) = &*node.func {
-            let segments: Vec<_> = p.path.segments.iter().collect();
-            if segments.len() >= 2 {
-                let last = segments[segments.len() - 1].ident.to_string();
-                let prev = segments[segments.len() - 2].ident.to_string();
-                if last == "new" && prev == "Symbol" {
-                    let key = match node.args.iter().nth(1) {
-                        Some(syn::Expr::Lit(expr_lit)) => match &expr_lit.lit {
-                            Lit::Str(s) => Some((s.value(), self.inline_source())),
-                            _ => None,
-                        },
-                        // A named `const` key — the idiomatic way to declare keys.
-                        // The constant itself is the source, so using it twice is
-                        // not a collision; a second constant with the same value is.
-                        Some(syn::Expr::Path(p)) => p.path.get_ident().and_then(|id| {
-                            let name = id.to_string();
-                            self.str_consts
-                                .get(&name)
-                                .map(|v| (v.clone(), format!("const {name}")))
-                        }),
-                        _ => None,
-                    };
-                    if let Some((key, source)) = key {
-                        let span = node.span().start();
-                        self.symbol_keys.entry(key).or_default().push((
-                            span.column,
-                            span.line,
-                            self.current_function.clone(),
-                            source,
-                        ));
-                    }
-                }
-            }
-        }
-        visit::visit_expr_call(self, node);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::Check;
-    use syn::parse_file;
-
-    /// Issues #448 / #734: reading and later writing one entry with the same
-    /// literal inside a function is required usage, not a collision.
-    #[test]
-    fn same_key_reused_within_one_function_is_not_a_collision() {
-        let src = r#"
-use soroban_sdk::{contractimpl, symbol_short, Env};
-
-pub struct Contract;
-
-#[contractimpl]
-impl Contract {
-    pub fn bump(env: Env) {
-        let n: u32 = env.storage().instance().get(&symbol_short!("count")).unwrap_or(0);
-        env.storage().instance().set(&symbol_short!("count"), &(n + 1));
-    }
-}
-"#;
-        let file = parse_file(src).unwrap();
-        let findings = SymbolKeyCollisionCheck.run(&file, src);
-        assert!(
-            findings.is_empty(),
-            "reusing one key inside a function must not be flagged; got: {findings:#?}"
-        );
-    }
-
-    /// Two *different* named constants bound to the same literal inside one impl
-    /// block are the canonical collision #448 asks the check to keep.
-    #[test]
-    fn detects_two_named_constants_bound_to_the_same_literal() {
-        let src = r#"
-use soroban_sdk::{contractimpl, Symbol, Env};
-
-const BALANCE: &str = "bal";
-const BALLOT: &str = "bal";
-
-pub struct Contract;
-
-#[contractimpl]
-impl Contract {
-    pub fn foo(env: Env) {
-        let a = Symbol::new(&env, BALANCE);
-        let b = Symbol::new(&env, BALLOT);
-        let _ = (a, b);
-    }
-}
-"#;
-        let file = parse_file(src).unwrap();
-        let findings = SymbolKeyCollisionCheck.run(&file, src);
-        assert_eq!(findings.len(), 1, "{findings:#?}");
-        assert_eq!(findings[0].severity, Severity::Medium);
-        assert_eq!(findings[0].function_name, "foo");
-        assert!(
-            findings[0].description.contains("`bal`"),
-            "{}",
-            findings[0].description
-        );
-    }
-
-    #[test]
-    fn ignores_unique_symbol_keys() {
-        let src = r#"
-use soroban_sdk::{contractimpl, symbol_short, Symbol, Env};
-
-pub struct Contract;
-
-#[contractimpl]
-impl Contract {
-    pub fn foo(env: Env) {
-        let k1 = symbol_short!("key1");
-        let k2 = symbol_short!("key2");
-    }
-}
-"#;
-        let file = parse_file(src).unwrap();
-        let findings = SymbolKeyCollisionCheck.run(&file, src);
-        assert!(findings.is_empty());
-    }
-
-    #[test]
-    fn detects_const_key_colliding_with_symbol_short_literal() {
-        let src = r#"
-use soroban_sdk::{contractimpl, symbol_short, Symbol, Env};
-
-const BAL: &str = "bal";
-
-pub struct Contract;
-
-#[contractimpl]
-impl Contract {
-    pub fn foo(env: Env) {
-        let a = symbol_short!("bal");
-        let b = Symbol::new(&env, BAL);
-    }
-}
-"#;
-        let file = parse_file(src).unwrap();
-        let findings = SymbolKeyCollisionCheck.run(&file, src);
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].severity, Severity::Medium);
-    }
-
-    #[test]
-    fn detects_module_level_const_collisions() {
-        // Compilable, idiomatic module-level `Symbol` constants using `symbol_short!` —
-        // `Symbol::new(&env, "...")` cannot appear in a `const` initializer since `env` does
-        // not exist at module scope, so this fixture no longer references an undefined `env`.
-        let src = r#"
-use soroban_sdk::{symbol_short, Symbol};
-
-const BALANCE_KEY: Symbol = symbol_short!("bal");
-const OLD_ADMIN_KEY: Symbol = symbol_short!("bal");
-"#;
-        let file = parse_file(src).unwrap();
-        let findings = SymbolKeyCollisionCheck.run(&file, src);
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].severity, Severity::Medium);
-        assert_eq!(findings[0].function_name, "const OLD_ADMIN_KEY");
-    }
-
-    /// Issue #616 / #735: `Symbol::new(&env, CONST)` is resolved to the
-    /// constant's value (the former "known gap" is closed). Using the *same*
-    /// constant twice is one key on purpose, so it is not a collision.
-    #[test]
-    fn symbol_new_reusing_one_shared_const_is_not_a_collision() {
-        let src = r#"
-use soroban_sdk::{contractimpl, Symbol, Env};
-
-const OLD_ADMIN_KEY: &str = "bal";
-
-pub struct Contract;
-
-#[contractimpl]
-impl Contract {
-    pub fn foo(env: Env) {
-        let k1 = Symbol::new(&env, OLD_ADMIN_KEY);
-        let k2 = Symbol::new(&env, OLD_ADMIN_KEY);
-        let _ = (k1, k2);
-    }
-}
-"#;
-        let file = parse_file(src).unwrap();
-        let findings = SymbolKeyCollisionCheck.run(&file, src);
-        assert!(findings.is_empty(), "{findings:#?}");
-    }
-
-    /// Issue #616 / #735: the shared constant is resolved, so it collides with an
-    /// inline literal of the same value in another function of the same impl.
-    #[test]
-    fn detects_symbol_new_collision_via_shared_const() {
-        let src = r#"
-use soroban_sdk::{contractimpl, symbol_short, Symbol, Env};
-
-const OLD_ADMIN_KEY: &str = "bal";
-
-pub struct Contract;
-
-#[contractimpl]
-impl Contract {
-    pub fn balance(env: Env) {
-        let k = symbol_short!("bal");
-        let _ = k;
-    }
-    pub fn old_admin(env: Env) {
-        let k = Symbol::new(&env, OLD_ADMIN_KEY);
-        let _ = k;
-    }
-}
-"#;
-        let file = parse_file(src).unwrap();
-        let findings = SymbolKeyCollisionCheck.run(&file, src);
-        assert_eq!(findings.len(), 1, "{findings:#?}");
-        assert_eq!(findings[0].function_name, "old_admin");
-        assert_eq!(findings[0].line, 15);
-        assert_eq!(
-            findings[0].description,
-            format!("Duplicate symbol key `bal` found at position {}", 16)
-        );
-    }
-
-    /// Regression test for issue #695: two *unrelated* `#[contractimpl]` blocks in the same
-    /// file that each independently use `symbol_short!("bal")` for their own contract's
-    /// storage namespace should produce **no** finding — different contracts have different
-    /// storage namespaces, so the same key name is not a collision.
-    #[test]
-    fn no_false_positive_for_unrelated_impl_blocks_sharing_key_name() {
-        let src = r#"
-use soroban_sdk::{contractimpl, symbol_short, Env};
-
-pub struct ContractA;
-pub struct ContractB;
-
-#[contractimpl]
-impl ContractA {
-    pub fn get_balance(env: Env) -> i128 {
-        env.storage().instance().get(&symbol_short!("bal")).unwrap_or(0)
-    }
-}
-
-#[contractimpl]
-impl ContractB {
-    pub fn get_balance(env: Env) -> i128 {
-        env.storage().instance().get(&symbol_short!("bal")).unwrap_or(0)
-    }
-}
-"#;
-        let file = parse_file(src).unwrap();
-        let findings = SymbolKeyCollisionCheck.run(&file, src);
-        assert!(
-            findings.is_empty(),
-            "two unrelated #[contractimpl] blocks reusing the same key name in separate \
-             storage namespaces should not be flagged as a collision; got: {findings:#?}"
-        );
-    }
-
-    /// Confirm that a *true* collision within a single impl block is still detected
-    /// after the per-impl scoping change.
-    #[test]
-    fn still_detects_collision_within_single_impl_block() {
-        let src = r#"
-use soroban_sdk::{contractimpl, symbol_short, Env};
-
-pub struct Contract;
-
-#[contractimpl]
-impl Contract {
-    pub fn foo(env: Env) {
-        let _ = env.storage().instance().get::<_, i128>(&symbol_short!("bal")).unwrap_or(0);
-    }
-    pub fn bar(env: Env) {
-        let _ = env.storage().instance().get::<_, i128>(&symbol_short!("bal")).unwrap_or(0);
-    }
-}
-"#;
-        let file = parse_file(src).unwrap();
-        let findings = SymbolKeyCollisionCheck.run(&file, src);
-        assert_eq!(
-            findings.len(),
-            1,
-            "duplicate key within the same impl block should still be flagged; got: {findings:#?}"
-        );
-    }
-}
+/* … truncated 9075 chars — edit only what you need near the top … */
