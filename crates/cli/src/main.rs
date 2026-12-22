@@ -1,4 +1,5 @@
 use soroban_guard_cli::config;
+use soroban_guard_cli::watch::{format_watch_summary, WatchHistory};
 
 use clap::{ArgGroup, CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, Shell};
@@ -73,9 +74,18 @@ enum Commands {
         /// Don't clear the terminal between watch-mode re-scans
         #[arg(long)]
         no_clear: bool,
+        /// In --watch mode, show only findings that are new since the previous re-scan
+        #[arg(long, requires = "watch")]
+        watch_changes_only: bool,
         /// Cap the number of findings printed to stdout (0 = unlimited, default: 0)
         #[arg(long, value_name = "N", default_value_t = 0)]
         max_findings: usize,
+        /// Load configuration from this explicit soroban-guard.toml path instead of discovering one
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+        /// Do not load any soroban-guard.toml configuration file
+        #[arg(long, conflicts_with = "config")]
+        no_config: bool,
     },
     /// List the checks that are enabled by default
     ListChecks {
@@ -128,115 +138,136 @@ fn should_print_results(quiet: bool, should_fail: bool) -> bool {
     !quiet || should_fail
 }
 
-/// Run a single scan and print its results.
-/// Returns the exit code that would normally be passed to `std::process::exit`
-/// (0 = pass, 1 = findings above threshold, 2 = I/O error).
-fn run_scan(
+/// Result of one completed scan, before it is rendered.
+struct ScanData {
+    findings: Vec<Finding>,
+    files_scanned: usize,
+    files_skipped: usize,
+}
+
+/// Run a single scan and return its findings and counters.
+fn execute_scan(
     opts: &ScanOptions,
     active_checks: &[Box<dyn soroban_guard_checks::Check + Send + Sync>],
+) -> Result<ScanData, ScanError> {
+    scan_directory_with_checks(&opts.path, &opts.exclude, &opts.includes, active_checks).map(
+        |(results, files_scanned, files_skipped, _check_panics)| ScanData {
+            findings: results.into_iter().flat_map(|r| r.findings).collect(),
+            files_scanned,
+            files_skipped,
+        },
+    )
+}
+
+/// Print scan results. `pretty_findings` optionally restricts the pretty
+/// formatter to a subset (used by `--watch-changes-only`); structured formats
+/// always receive the complete result set.
+fn emit_scan_result(
+    opts: &ScanOptions,
+    data: &ScanData,
+    pretty_findings: Option<&[Finding]>,
 ) -> i32 {
-    match scan_directory_with_checks(&opts.path, &opts.exclude, &opts.includes, active_checks) {
-        Ok((results, files_scanned, files_skipped, _check_panics)) => {
-            let findings: Vec<Finding> = results.into_iter().flat_map(|r| r.findings).collect();
-            let should_fail = findings.iter().any(|f| f.severity <= opts.fail_threshold);
+    let findings = &data.findings;
+    let should_fail = findings.iter().any(|f| f.severity <= opts.fail_threshold);
 
-            // Produce the serialized payload for the selected structured format,
-            // then emit it via a single shared write-or-print path (Issue #430).
-            // All three formats use println! (trailing newline) as the convention.
-            let structured_payload: Option<Result<String, String>> = if opts.json {
-                Some(
-                    json_payload(&findings, files_scanned, files_skipped)
-                        .map_err(|e| e.to_string()),
-                )
-            } else if opts.sarif {
-                Some(
-                    serde_json::to_string_pretty(&build_sarif(&findings, files_skipped))
-                        .map_err(|e| e.to_string()),
-                )
-            } else if opts.markdown {
-                Some(Ok(render_markdown(&findings)))
-            } else {
-                None
-            };
+    // Produce the serialized payload for the selected structured format,
+    // then emit it via a single shared write-or-print path (Issue #430).
+    // All three formats use println! (trailing newline) as the convention.
+    let structured_payload: Option<Result<String, String>> = if opts.json {
+        Some(json_payload(findings, data.files_scanned, data.files_skipped).map_err(|e| e.to_string()))
+    } else if opts.sarif {
+        Some(
+            serde_json::to_string_pretty(&build_sarif(findings, data.files_skipped))
+                .map_err(|e| e.to_string()),
+        )
+    } else if opts.markdown {
+        Some(Ok(render_markdown(findings)))
+    } else {
+        None
+    };
 
-            if let Some(result) = structured_payload {
-                match result {
-                    Ok(payload) => {
-                        // `--quiet` suppresses console text only; a requested `--output`
-                        // file is a build artifact and must always be written, whether
-                        // the scan passes or fails (Issue #625).
-                        if let Some(ref out_path) = opts.output {
-                            if let Err(e) = write_output(out_path, &payload) {
-                                eprintln!("{} {}", "error:".red().bold(), e);
-                                return 2;
-                            }
-                        }
-                        if opts.output.is_none() && should_print_results(opts.quiet, should_fail) {
-                            println!("{payload}");
-                        }
-                    }
-                    Err(e) => {
+    if let Some(result) = structured_payload {
+        match result {
+            Ok(payload) => {
+                // `--quiet` suppresses console text only; a requested `--output`
+                // file is a build artifact and must always be written, whether
+                // the scan passes or fails (Issue #625).
+                if let Some(ref out_path) = opts.output {
+                    if let Err(e) = write_output(out_path, &payload) {
                         eprintln!("{} {}", "error:".red().bold(), e);
                         return 2;
                     }
                 }
-            } else if should_print_results(opts.quiet, should_fail) {
-                let (display, truncated) = truncate(&findings, opts.max_findings);
-                print_pretty(
-                    &findings,
-                    display,
-                    files_scanned,
-                    opts.path.display().to_string(),
-                    truncated,
-                );
-            }
-
-            if opts.verbose {
-                eprintln!("Scanned {} file(s).", files_scanned);
-                if files_skipped > 0 {
-                    eprintln!("Skipped {} generated file(s) from analysis.", files_skipped);
+                if opts.output.is_none() && should_print_results(opts.quiet, should_fail) {
+                    println!("{payload}");
                 }
             }
-
-            if should_fail {
-                1
-            } else {
-                0
+            Err(e) => {
+                eprintln!("{} {}", "error:".red().bold(), e);
+                return 2;
             }
         }
-        Err(e) => {
-            // A directory with several unparseable/unreadable files surfaces every
-            // one of them (issue #629) instead of just the first one rayon happened
-            // to observe; every other error prints as the single message it is.
-            let messages: Vec<String> = match &e {
-                ScanError::Multiple(errs) => errs.iter().map(ToString::to_string).collect(),
-                other => vec![other.to_string()],
-            };
-            if opts.json {
-                let envelope = serde_json::json!({ "error": e.to_string(), "errors": messages });
-                match serde_json::to_string_pretty(&envelope) {
-                    Ok(payload) => {
-                        // #669: --output must be written even when the scan errors so that
-                        // CI pipelines that unconditionally upload the output artifact get a
-                        // machine-readable error document instead of a missing file.
-                        if let Some(ref out_path) = opts.output {
-                            if let Err(write_err) = write_output(out_path, &payload) {
-                                eprintln!("{} {}", "error:".red().bold(), write_err);
-                            }
-                        } else {
-                            println!("{}", payload);
-                        }
-                    }
-                    Err(json_err) => eprintln!("{} {}", "error:".red().bold(), json_err),
-                }
-            } else {
-                for message in &messages {
-                    eprintln!("{} {}", "error:".red().bold(), message);
-                }
-            }
-            2
+    } else if should_print_results(opts.quiet, should_fail) {
+        let display_findings = pretty_findings.unwrap_or(findings);
+        let (display, truncated) = truncate(display_findings, opts.max_findings);
+        print_pretty(
+            display_findings,
+            display,
+            data.files_scanned,
+            opts.path.display().to_string(),
+            truncated,
+        );
+    }
+
+    if opts.verbose {
+        eprintln!("Scanned {} file(s).", data.files_scanned);
+        if data.files_skipped > 0 {
+            eprintln!(
+                "Skipped {} generated file(s) from analysis.",
+                data.files_skipped
+            );
         }
     }
+
+    if should_fail {
+        1
+    } else {
+        0
+    }
+}
+
+/// Report a scan failure, returning exit code 2.
+fn report_scan_error(opts: &ScanOptions, e: &ScanError) -> i32 {
+    // A directory with several unparseable/unreadable files surfaces every
+    // one of them (issue #629) instead of just the first one rayon happened
+    // to observe; every other error prints as the single message it is.
+    let messages: Vec<String> = match e {
+        ScanError::Multiple(errs) => errs.iter().map(ToString::to_string).collect(),
+        other => vec![other.to_string()],
+    };
+    if opts.json {
+        let envelope = serde_json::json!({ "error": e.to_string(), "errors": messages });
+        match serde_json::to_string_pretty(&envelope) {
+            Ok(payload) => {
+                // #669: --output must be written even when the scan errors so that
+                // CI pipelines that unconditionally upload the output artifact get a
+                // machine-readable error document instead of a missing file.
+                if let Some(ref out_path) = opts.output {
+                    if let Err(write_err) = write_output(out_path, &payload) {
+                        eprintln!("{} {}", "error:".red().bold(), write_err);
+                    }
+                } else {
+                    println!("{}", payload);
+                }
+            }
+            Err(json_err) => eprintln!("{} {}", "error:".red().bold(), json_err),
+        }
+    } else {
+        for message in &messages {
+            eprintln!("{} {}", "error:".red().bold(), message);
+        }
+    }
+    2
 }
 
 /// Returns a UTC time string like "23:09:36 UTC" without any external date crate.
@@ -312,7 +343,10 @@ fn main() {
             disable_check,
             watch,
             no_clear,
+            watch_changes_only,
             max_findings,
+            config: explicit_config,
+            no_config,
         } => {
             if no_color || std::env::var_os("NO_COLOR").is_some() {
                 colored::control::set_override(false);
@@ -326,7 +360,11 @@ fn main() {
                 p
             } else {
                 // Try to load soroban-guard.toml from current directory to get default path.
-                let config_for_default = match config::load(&PathBuf::from(".")) {
+                let config_for_default = match config::resolve(
+                    Path::new("."),
+                    explicit_config.as_deref(),
+                    no_config,
+                ) {
                     Ok((c, _)) => c.unwrap_or_default(),
                     Err(e) => {
                         eprintln!("{} {}", "error:".red().bold(), e);
@@ -345,7 +383,7 @@ fn main() {
             };
 
             // Load soroban-guard.toml, searching upward from the scan path.
-            let cfg = match config::load(&scan_path) {
+            let cfg = match config::resolve(&scan_path, explicit_config.as_deref(), no_config) {
                 Ok((c, config_path)) => {
                     if verbose {
                         match &config_path {
@@ -428,7 +466,15 @@ fn main() {
             };
 
             // Run the initial scan.
-            let exit_code = run_scan(&opts, &active_checks);
+            let initial_scan = execute_scan(&opts, &active_checks);
+            let exit_code = match &initial_scan {
+                Ok(data) => emit_scan_result(&opts, data, None),
+                Err(e) => report_scan_error(&opts, e),
+            };
+            let mut history = WatchHistory::new();
+            if let Ok(data) = &initial_scan {
+                history.record_scan_success(data.findings.clone());
+            }
 
             if !watch {
                 // Not in watch mode — preserve original exit-code behaviour.
@@ -542,7 +588,33 @@ fn main() {
                                     .bold()
                             );
 
-                            run_scan(&opts, &active_checks);
+                            match execute_scan(&opts, &active_checks) {
+                                Ok(data) => {
+                                    let diff = history.record_scan_success(data.findings.clone());
+                                    if let Some(diff) = &diff {
+                                        eprintln!(
+                                            "{}",
+                                            format_watch_summary(&chrono_timestamp(), diff)
+                                        );
+                                    }
+                                    let changed_only = if watch_changes_only
+                                        && !json
+                                        && !sarif
+                                        && !markdown
+                                    {
+                                        diff.as_ref().map(|diff| diff.new.as_slice())
+                                    } else {
+                                        None
+                                    };
+                                    emit_scan_result(&opts, &data, changed_only);
+                                }
+                                Err(e) => {
+                                    // Keep the last good result so a half-typed file
+                                    // does not make the next scan look all-new.
+                                    history.record_scan_failure();
+                                    report_scan_error(&opts, &e);
+                                }
+                            }
                             // In watch mode we never exit on findings — keep watching.
                         }
                         Err(e) => {
@@ -1163,7 +1235,7 @@ fn style_check_name(check_name: &str, severity: Severity) -> String {
     match severity {
         Severity::High => check_name.red().bold().to_string(),
         Severity::Medium => check_name.magenta().to_string(),
-        Severity::Low => check_name.dimmed().to_string(),
+        Severity::Low => check_name.white().dimmed().to_string(),
     }
 }
 
