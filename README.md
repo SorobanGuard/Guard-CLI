@@ -138,7 +138,15 @@ Re-run the scan whenever a `.rs` file changes. The terminal is cleared between r
 ```bash
 cargo run -p soroban-guard-cli -- scan ./path/to/contract-crate --watch
 cargo run -p soroban-guard-cli -- scan ./path/to/contract-crate --watch --no-clear
+cargo run -p soroban-guard-cli -- scan ./path/to/contract-crate --watch --watch-changes-only
 ```
+
+After each re-scan, watch mode prints a stderr summary of what changed since
+the previous successful scan (for example `1 new, 2 fixed, 27 unchanged`) plus
+the new and fixed findings. Findings are matched by check, file, function and
+occurrence rather than line number, so moving code is not reported as new.
+`--watch-changes-only` hides unchanged findings from the pretty report; a parse
+error keeps the last good result for the next comparison.
 
 Print full documentation for a single check:
 
