@@ -98,19 +98,30 @@ let result = a + b;
 
 Rules:
 
-- The comment attaches to the next line of real code. Blank lines, `//` / `///` / `//!`
-  comments, and `#[...]` attribute lines between the annotation and its target are skipped,
-  so this suppresses `set_fee` as expected:
+- The comment attaches to the next statement or item, resolved from the syntax tree.
+  Blank lines, `//` / `///` / `//!` comments, and attributes between the annotation and
+  its target are skipped. The suppression covers the whole span of that statement or
+  item, attributes included, so multi-line formatting is safe:
 
   ```rust
+  // soroban-guard: allow(unchecked-arithmetic)
+  let total =
+      rate * amount;
+
   // soroban-guard: allow(missing-event-emission)
-  /// Updates the fee schedule.
-  #[allow(dead_code)]
+  #[allow(
+      clippy::too_many_arguments
+  )]
   pub fn set_fee(env: Env, bps: u32) { /* ... */ }
   ```
 
-- If the first line of real code below the annotation is a `#[contractimpl]` method, the
-  suppression is function-scoped; otherwise it applies to that single line.
+- Only the targeted statement or item is covered; the next statement after it is still
+  reported.
+- A suppression above a statement that contains a block (`if`, `for`, `while`, `loop`,
+  or `match`) covers only the header, up to and including the opening `{`. Findings
+  inside the block body are still reported.
+- If the target is a `#[contractimpl]` method, the suppression is function-scoped;
+  otherwise it covers the target's line span.
 - The check name inside `allow(...)` must exactly match the check's `name()` value.
 - Multiple checks can be suppressed with a comma-separated list:
   `// soroban-guard: allow(delegate-call-risk, missing-event-emission)`
