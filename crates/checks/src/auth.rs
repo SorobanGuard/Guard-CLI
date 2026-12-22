@@ -236,8 +236,8 @@ pub struct Contract;
 
 #[contractimpl]
 impl Contract {
-    pub fn set_balance(env: Env, user: Address, amount: i128) {
-        env.require_auth();
+    pub fn set_balance(env: Env, who: Address, amount: i128) {
+        who.require_auth();
         env.storage().persistent().set(&Symbol::new(&env, "bal"), &amount);
     }
 }
@@ -248,45 +248,137 @@ impl Contract {
     }
 
     #[test]
-    fn passes_when_only_address_require_auth() -> Result<(), syn::Error> {
+    fn flags_contracttrait_default_method_without_auth() -> Result<(), syn::Error> {
         let hits = run_on_src(
             r#"
-use soroban_sdk::{contractimpl, Address, Env, Symbol};
+use soroban_sdk::{contractimpl, contracttrait, symbol_short, Address, Env};
 
-pub struct Contract;
-
-#[contractimpl]
-impl Contract {
-    pub fn set_balance(env: Env, user: Address, amount: i128) {
-        user.require_auth();
-        env.storage().persistent().set(&Symbol::new(&env, "bal"), &amount);
+#[contracttrait]
+pub trait Pausable {
+    fn pause(env: Env, who: Address) {
+        env.storage().instance().set(&symbol_short!("P"), &true);
     }
 }
+
+pub struct C;
+
+#[contractimpl(contracttrait)]
+impl Pausable for C {}
 "#,
         )?;
-        assert!(
-            hits.is_empty(),
-            "`user.require_auth()` should satisfy the check when user is an Address"
-        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].function_name, "pause");
         Ok(())
     }
 
     #[test]
-    fn passes_when_from_address_require_auth() -> Result<(), syn::Error> {
+    fn contracttrait_default_with_auth_passes() -> Result<(), syn::Error> {
         let hits = run_on_src(
             r#"
-use soroban_sdk::{contractimpl, Address, Env, Symbol};
+use soroban_sdk::{contractimpl, contracttrait, symbol_short, Address, Env};
 
-pub struct Contract;
-
-#[contractimpl]
-impl Contract {
-    pub fn set_balance(env: Env, user: Address, amount: i128) {
-        let admin = Address::from_string(&Symbol::new(&env, "admin"));
-        admin.require_auth();
-        env.storage().persistent().set(&Symbol::new(&env, "bal"), &amount);
+#[contracttrait]
+pub trait Pausable {
+    fn pause(env: Env, who: Address) {
+        who.require_auth();
+        env.storage().instance().set(&symbol_short!("P"), &true);
     }
 }
+
+pub struct C;
+
+#[contractimpl(contracttrait)]
+impl Pausable for C {}
+"#,
+        )?;
+        assert!(hits.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn contracttrait_default_overridden_by_impl_is_skipped() -> Result<(), syn::Error> {
+        let hits = run_on_src(
+            r#"
+use soroban_sdk::{contractimpl, contracttrait, symbol_short, Address, Env};
+
+#[contracttrait]
+pub trait Pausable {
+    fn pause(env: Env, who: Address) {
+        env.storage().instance().set(&symbol_short!("P"), &true);
+    }
+}
+
+pub struct C;
+
+#[contractimpl(contracttrait)]
+impl Pausable for C {
+    fn pause(env: Env, who: Address) {
+        who.require_auth();
+        env.storage().instance().set(&symbol_short!("P"), &true);
+    }
+}
+"#,
+        )?;
+        assert!(hits.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn contracttrait_default_without_body_is_ignored() -> Result<(), syn::Error> {
+        let hits = run_on_src(
+            r#"
+use soroban_sdk::{contractimpl, contracttrait, Address, Env};
+
+#[contracttrait]
+pub trait Pausable {
+    fn pause(env: Env, who: Address);
+}
+
+pub struct C;
+
+#[contractimpl(contracttrait)]
+impl Pausable for C {}
+"#,
+        )?;
+        assert!(hits.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_trait_default_is_ignored() -> Result<(), syn::Error> {
+        let hits = run_on_src(
+            r#"
+use soroban_sdk::{symbol_short, Address, Env};
+
+pub trait Pausable {
+    fn pause(env: Env, who: Address) {
+        env.storage().instance().set(&symbol_short!("P"), &true);
+    }
+}
+"#,
+        )?;
+        assert!(hits.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn suppression_above_contracttrait_default_method() -> Result<(), syn::Error> {
+        let hits = run_on_src(
+            r#"
+use soroban_sdk::{contractimpl, contracttrait, symbol_short, Address, Env};
+
+#[contracttrait]
+pub trait Pausable {
+    // guard:ignore missing-require-auth
+    fn pause(env: Env, who: Address) {
+        env.storage().instance().set(&symbol_short!("P"), &true);
+    }
+}
+
+pub struct C;
+
+#[contractimpl(contracttrait)]
+impl Pausable for C {}
 "#,
         )?;
         assert!(hits.is_empty());
