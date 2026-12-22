@@ -1,6 +1,6 @@
 use crate::{Check, Finding, Severity};
 use syn::visit::{self, Visit};
-use syn::{ExprMethodCall, Block};
+use syn::{Block, Expr, ExprMethodCall};
 
 
 const CHECK_NAME: &str = "unchecked-token-amount";
@@ -38,9 +38,18 @@ impl<'ast> Visit<'ast> for TokenAmountVisitor {
 
     fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
         let method_name = node.method.to_string();
-        if TRANSFER_METHODS.iter().any(|&m| method_name.contains(m)) {
-            if let Some(ref _block) = self.current_block {
-                if !has_amount_guard(_block) {
+        if let Some(amount_index) = amount_arg_index(&method_name) {
+            if let Some(ref block) = self.current_block {
+                let amount_ident = node
+                    .args
+                    .iter()
+                    .nth(amount_index)
+                    .and_then(extract_ident);
+                let guarded = match amount_ident {
+                    Some(ident) => has_amount_guard(block, &ident),
+                    None => false,
+                };
+                if !guarded {
                     self.findings.push(Finding {
                         check_name: CHECK_NAME.to_string(),
                         severity: Severity::Medium,
@@ -65,22 +74,47 @@ impl<'ast> Visit<'ast> for TokenAmountVisitor {
     }
 }
 
-fn has_amount_guard(block: &Block) -> bool {
-    let mut visitor = AmountGuardVisitor::default();
+/// Returns the positional index of the amount argument for a known token method,
+/// or `None` if the method name is not an exact match.
+fn amount_arg_index(method_name: &str) -> Option<usize> {
+    match method_name {
+        "transfer" => Some(2),
+        "transfer_from" => Some(3),
+        "xfer" => Some(2),
+        "mint" => Some(1),
+        _ => None,
+    }
+}
+
+/// Extracts the identifier from an expression, unwrapping references and parens.
+fn extract_ident(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Reference(r) => extract_ident(&r.expr),
+        Expr::Paren(p) => extract_ident(&p.expr),
+        Expr::Path(p) => p.path.get_ident().map(|i| i.to_string()),
+        _ => None,
+    }
+}
+
+fn has_amount_guard(block: &Block, amount_ident: &str) -> bool {
+    let mut visitor = AmountGuardVisitor {
+        amount_ident: amount_ident.to_string(),
+        found_guard: false,
+    };
     visit::visit_block(&mut visitor, block);
     visitor.found_guard
 }
 
-#[derive(Default)]
 struct AmountGuardVisitor {
+    amount_ident: String,
     found_guard: bool,
 }
 
 impl<'ast> Visit<'ast> for AmountGuardVisitor {
     fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
-        if let syn::Expr::Path(left) = &*node.left {
+        if let Expr::Path(left) = &*node.left {
             if let Some(ident) = left.path.get_ident() {
-                if ident == "amount"
+                if ident == self.amount_ident
                     && matches!(
                         node.op,
                         syn::BinOp::Gt(_) | syn::BinOp::Ge(_) | syn::BinOp::Lt(_) | syn::BinOp::Le(_)
@@ -95,7 +129,7 @@ impl<'ast> Visit<'ast> for AmountGuardVisitor {
 
     fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
         let cond_text = format!("{:?}", node.cond);
-        if cond_text.contains("amount") {
+        if cond_text.contains(&self.amount_ident) {
             self.found_guard = true;
         }
         visit::visit_expr_if(self, node);
@@ -104,7 +138,7 @@ impl<'ast> Visit<'ast> for AmountGuardVisitor {
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
         // Only treat assertion/requirement-style macros as guards.
         // Logging, event-emission, or other macros that happen to mention
-        // "amount" in their arguments must NOT suppress the finding.
+        // the amount must NOT suppress the finding.
         let macro_name = node
             .path
             .segments
@@ -124,7 +158,7 @@ impl<'ast> Visit<'ast> for AmountGuardVisitor {
         if is_assert_like {
             use quote::ToTokens;
             let macro_text = node.tokens.to_token_stream().to_string();
-            if macro_text.contains("amount") {
+            if macro_text.contains(&self.amount_ident) {
                 self.found_guard = true;
             }
         }
@@ -212,6 +246,66 @@ impl C {
         let check = UncheckedTokenAmountCheck;
         let findings = check.run(&file, src);
         assert!(findings.is_empty(), "assert!(amount > 0) should suppress finding");
+        Ok(())
+    }
+
+    /// Guard on a differently-named amount parameter must suppress the finding.
+    #[test]
+    fn does_not_flag_guarded_transfer_with_custom_param_name() -> Result<(), syn::Error> {
+        let src = r#"
+#[contractimpl]
+impl C {
+    pub fn pay(env: Env, tok: Address, from: Address, to: Address, value: i128) {
+        from.require_auth();
+        if value <= 0 { panic!("bad value"); }
+        let t = token::Client::new(&env, &tok);
+        t.transfer(&from, &to, &value);
+    }
+}
+        "#;
+        let file = parse_file(src)?;
+        let check = UncheckedTokenAmountCheck;
+        let findings = check.run(&file, src);
+        assert!(findings.is_empty(), "guard on `value` should suppress finding");
+        Ok(())
+    }
+
+    /// A guard on a different variable must not silence the finding.
+    #[test]
+    fn flags_transfer_with_mismatched_guard() -> Result<(), syn::Error> {
+        let src = r#"
+#[contractimpl]
+impl C {
+    pub fn pay(env: Env, tok: Address, from: Address, to: Address, value: i128) {
+        let other = 1i128;
+        if other > 0 { }
+        let t = token::Client::new(&env, &tok);
+        t.transfer(&from, &to, &value);
+    }
+}
+        "#;
+        let file = parse_file(src)?;
+        let check = UncheckedTokenAmountCheck;
+        let findings = check.run(&file, src);
+        assert_eq!(findings.len(), 1, "guard on unrelated variable must not suppress finding");
+        Ok(())
+    }
+
+    /// Methods merely containing "transfer" (e.g. transfer_ownership) must not be flagged.
+    #[test]
+    fn does_not_flag_transfer_ownership() -> Result<(), syn::Error> {
+        let src = r#"
+#[contractimpl]
+impl C {
+    pub fn change_owner(env: Env, vault: Address, owner: Address) {
+        VaultClient::new(&env, &vault).transfer_ownership(&owner);
+    }
+}
+        "#;
+        let file = parse_file(src)?;
+        let check = UncheckedTokenAmountCheck;
+        let findings = check.run(&file, src);
+        assert!(findings.is_empty(), "transfer_ownership must not be flagged");
         Ok(())
     }
 }
