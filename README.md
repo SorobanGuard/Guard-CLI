@@ -104,6 +104,12 @@ Emit a Markdown table (handy for PR comments or docs):
 cargo run -p soroban-guard-cli -- scan ./path/to/contract-crate --markdown
 ```
 
+`--markdown` output is kept within GitHub's comment size limit by default
+(`--markdown-limit 65000` characters; `0` disables the limit). When a report
+exceeds the limit, descriptions and suggestions move into collapsed `<details>`
+sections grouped by check, and the least severe findings are omitted with a
+note explaining how many were left out.
+
 For plain terminal output, disable ANSI colors with:
 
 ```bash
@@ -131,7 +137,7 @@ cargo run -p soroban-guard-cli -- scan ./path/to/contract-crate --verbose
 cargo run -p soroban-guard-cli -- scan ./path/to/contract-crate --max-findings 50
 ```
 
-`--max-findings` caps how many findings the pretty formatter prints (the trailing summary still counts the full result set). Use `--max-findings 0` to show all findings — the default.
+`--max-findings` caps how many findings the pretty formatter prints (the trailing summary still counts the full result set). Use `--max-findings 0` to show all findings — the default. It applies to pretty output only and does not affect `--json`, `--sarif`, or `--markdown`.
 
 Re-run the scan whenever a `.rs` file changes. The terminal is cleared between runs when output goes to a TTY; pass `--no-clear` to keep previous results on screen:
 

@@ -6,11 +6,15 @@ use colored::Colorize;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 use soroban_guard_analyzer::{is_ignored_path, scan_directory_with_checks, ScanError};
 use soroban_guard_checks::{default_checks, default_checks_with_config, Finding, Severity};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+
+/// Default character budget for `--markdown` output, comfortably under
+/// GitHub's 65,536-character comment limit.
+const DEFAULT_MARKDOWN_LIMIT: usize = 65_000;
 
 #[derive(Parser)]
 #[command(name = "soroban-guard")]
@@ -73,9 +77,12 @@ enum Commands {
         /// Don't clear the terminal between watch-mode re-scans
         #[arg(long)]
         no_clear: bool,
-        /// Cap the number of findings printed to stdout (0 = unlimited, default: 0)
+        /// Cap the number of findings shown in pretty output (does not affect --json, --sarif, or --markdown; 0 = unlimited, default: 0)
         #[arg(long, value_name = "N", default_value_t = 0)]
         max_findings: usize,
+        /// Maximum size of --markdown output in characters (0 = no limit, default: 65000)
+        #[arg(long, value_name = "CHARS", default_value_t = DEFAULT_MARKDOWN_LIMIT)]
+        markdown_limit: usize,
         /// Load configuration from this explicit soroban-guard.toml path instead of discovering one
         #[arg(long, value_name = "PATH")]
         config: Option<PathBuf>,
@@ -125,6 +132,7 @@ struct ScanOptions {
     exclude: Vec<String>,
     includes: Vec<String>,
     max_findings: usize,
+    markdown_limit: usize,
 }
 
 /// Whether scan results should be printed. `--quiet` suppresses output only while the
@@ -160,7 +168,7 @@ fn run_scan(
                         .map_err(|e| e.to_string()),
                 )
             } else if opts.markdown {
-                Some(Ok(render_markdown(&findings)))
+                Some(Ok(render_markdown_limited(&findings, opts.markdown_limit)))
             } else {
                 None
             };
@@ -319,6 +327,7 @@ fn main() {
             watch,
             no_clear,
             max_findings,
+            markdown_limit,
             config: explicit_config,
             no_config,
         } => {
@@ -437,6 +446,7 @@ fn main() {
                 exclude: exclude.clone(),
                 includes: include.clone(),
                 max_findings,
+                markdown_limit,
             };
 
             // Run the initial scan.
@@ -1152,6 +1162,165 @@ fn escape_md_cell(s: &str) -> String {
     s.replace('|', "\\|").replace('\n', " ").replace('\r', "")
 }
 
+/// Render Markdown within `limit` characters (0 = unlimited).
+///
+/// Reports that already fit are byte-for-byte identical to [`render_markdown`].
+/// Oversized reports first collapse Description/Suggestion into `<details>`
+/// sections grouped by check, then drop the least severe findings until the
+/// result fits. Complete rows and details blocks are always emitted whole.
+fn render_markdown_limited(findings: &[Finding], limit: usize) -> String {
+    let full = render_markdown(findings);
+    if limit == 0 || full.chars().count() <= limit {
+        return full;
+    }
+
+    let mut keep = vec![true; findings.len()];
+    loop {
+        let shown: Vec<&Finding> = findings
+            .iter()
+            .zip(&keep)
+            .filter_map(|(finding, &kept)| kept.then_some(finding))
+            .collect();
+        let omitted = findings.len() - shown.len();
+        let report = render_compact_markdown(findings, &shown, omitted, limit);
+        if report.chars().count() <= limit {
+            return report;
+        }
+
+        // Drop the least severe kept finding, breaking ties from the end so
+        // earlier findings stay stable. Severity is ordered High < Medium < Low.
+        let victim = findings
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| keep[*index])
+            .max_by_key(|(index, finding)| (finding.severity, *index))
+            .map(|(index, _)| index);
+        match victim {
+            Some(index) => keep[index] = false,
+            // Only the mandatory summary remains; never slice mid-row or mid-char.
+            None => return report,
+        }
+    }
+}
+
+fn markdown_severity(severity: Severity) -> &'static str {
+    match severity {
+        Severity::High => "**HIGH**",
+        Severity::Medium => "MEDIUM",
+        Severity::Low => "LOW",
+    }
+}
+
+fn markdown_check_cell(finding: &Finding) -> String {
+    if let Some(ref url) = finding.rule_url {
+        format!("[{}]({})", escape_md_cell(&finding.check_name), url)
+    } else {
+        escape_md_cell(&finding.check_name)
+    }
+}
+
+/// Compact form used when the full report is over the character limit:
+/// descriptions and suggestions move into collapsed `<details>` sections
+/// grouped by check.
+fn render_compact_markdown(
+    all: &[Finding],
+    shown: &[&Finding],
+    omitted: usize,
+    limit: usize,
+) -> String {
+    let mut out = String::new();
+    out.push_str("## Soroban Guard Findings\n\n");
+    if !shown.is_empty() {
+        out.push_str("| # | Severity | File | Line | Check | Function |\n");
+        out.push_str("|---|----------|------|------|-------|----------|\n");
+        for (index, finding) in shown.iter().enumerate() {
+            out.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} |\n",
+                index + 1,
+                markdown_severity(finding.severity),
+                escape_md_cell(&finding.file_path),
+                finding.line,
+                markdown_check_cell(finding),
+                escape_md_cell(&finding.function_name),
+            ));
+        }
+        out.push('\n');
+
+        let mut by_check: BTreeMap<&str, Vec<&Finding>> = BTreeMap::new();
+        for finding in shown {
+            by_check
+                .entry(finding.check_name.as_str())
+                .or_default()
+                .push(finding);
+        }
+        for (check, group) in by_check {
+            out.push_str("<details>\n");
+            out.push_str(&format!(
+                "<summary>{} ({})</summary>\n\n",
+                escape_md_cell(check),
+                group.len()
+            ));
+            let first = group[0];
+            let shared = group
+                .iter()
+                .all(|f| f.description == first.description && f.suggestion == first.suggestion);
+            if shared {
+                out.push_str(&escape_md_cell(&first.description));
+                if let Some(ref suggestion) = first.suggestion {
+                    out.push_str(&format!(
+                        "\n\n**Suggestion:** {}",
+                        escape_md_cell(suggestion)
+                    ));
+                }
+                out.push_str("\n\n");
+                for finding in group {
+                    out.push_str(&format!(
+                        "- `{}:{}` `{}`\n",
+                        finding.file_path.replace('`', "'"),
+                        finding.line,
+                        finding.function_name.replace('`', "'"),
+                    ));
+                }
+            } else {
+                for finding in group {
+                    out.push_str(&format!(
+                        "- `{}:{}` `{}`: {}",
+                        finding.file_path.replace('`', "'"),
+                        finding.line,
+                        finding.function_name.replace('`', "'"),
+                        escape_md_cell(&finding.description)
+                    ));
+                    if let Some(ref suggestion) = finding.suggestion {
+                        out.push_str(&format!(
+                            " **Suggestion:** {}",
+                            escape_md_cell(suggestion)
+                        ));
+                    }
+                    out.push('\n');
+                }
+            }
+            out.push_str("\n</details>\n");
+        }
+        out.push('\n');
+    }
+
+    let (high, medium, low) = severity_counts(all);
+    out.push_str(&format!(
+        "**{} finding(s): {} High, {} Medium, {} Low**\n",
+        all.len(),
+        high,
+        medium,
+        low
+    ));
+    if omitted > 0 {
+        out.push_str(&format!(
+            "\n_{} finding(s) left out to fit the {} character markdown limit. Re-run with --markdown-limit 0 or raise the limit to see them._\n",
+            omitted, limit
+        ));
+    }
+    out
+}
+
 fn summary_text(findings: &[Finding], files_scanned: usize) -> String {
     let (high, medium, low) = severity_counts(findings);
     format!("{high} High, {medium} Medium, {low} Low — across {files_scanned} file(s)")
@@ -1260,6 +1429,19 @@ mod tests {
             description: "desc".to_string(),
             rule_url: None,
             suggestion: None,
+        }
+    }
+
+    fn long_finding(check: &str, severity: Severity, line: usize, label: &str) -> Finding {
+        Finding {
+            check_name: check.to_string(),
+            severity,
+            file_path: format!("src/{label}.rs"),
+            line,
+            function_name: "f".to_string(),
+            description: format!("Description for {label}: {}", "x".repeat(80)),
+            rule_url: Some(format!("https://example.com/docs#{check}")),
+            suggestion: Some(format!("Fix {label}: {}", "y".repeat(60))),
         }
     }
 
@@ -1839,4 +2021,143 @@ mod tests {
             "stderr should contain 'unknown --fail-on value', got: {stderr}"
         );
     }
+    // ── --markdown-limit ─────────────────────────────────────────────────────
+
+    #[test]
+    fn markdown_under_limit_is_identical_to_full_render() {
+        let findings = vec![
+            long_finding("high-check", Severity::High, 10, "high"),
+            long_finding("low-check", Severity::Low, 20, "low"),
+        ];
+        let full = render_markdown(&findings);
+        let full_len = full.chars().count();
+
+        assert_eq!(render_markdown_limited(&findings, full_len), full);
+        assert_eq!(render_markdown_limited(&findings, full_len + 100), full);
+        assert_eq!(render_markdown_limited(&findings, 0), full);
+    }
+
+    #[test]
+    fn markdown_over_limit_moves_details_into_collapsed_sections() {
+        let findings: Vec<Finding> = (0..4)
+            .map(|i| Finding {
+                check_name: "shared-check".to_string(),
+                severity: Severity::Medium,
+                file_path: format!("src/f{i}.rs"),
+                line: i + 1,
+                function_name: "f".to_string(),
+                description: format!("Shared description: {}", "x".repeat(80)),
+                rule_url: None,
+                suggestion: Some(format!("Shared suggestion: {}", "y".repeat(60))),
+            })
+            .collect();
+        let full = render_markdown(&findings);
+        let refs: Vec<&Finding> = findings.iter().collect();
+        let compact = render_compact_markdown(&findings, &refs, 0, 0);
+        let limit = compact.chars().count();
+
+        assert!(full.chars().count() > limit, "fixture should be over the limit");
+
+        let out = render_markdown_limited(&findings, limit);
+        assert!(out.chars().count() <= limit);
+        assert_eq!(out, compact);
+        assert!(out.contains("<details>"));
+        assert!(out.contains("<summary>shared-check (4)</summary>"));
+        assert!(!out.contains("| Description | Suggestion |"));
+        assert!(out.contains("**4 finding(s): 0 High, 4 Medium, 0 Low**"));
+        for line in out.lines().filter(|line| line.starts_with('|')) {
+            assert!(line.ends_with('|'), "cut table row: {line}");
+        }
+    }
+
+    #[test]
+    fn markdown_never_drops_high_while_lower_severity_is_kept() {
+        let mut findings = vec![long_finding("high-check", Severity::High, 1, "high")];
+        findings.extend(
+            (0..6).map(|i| long_finding(&format!("low-{i}"), Severity::Low, i + 2, &format!("low{i}"))),
+        );
+        findings.extend({
+            (0..3).map(|i| long_finding(&format!("med-{i}"), Severity::Medium, i + 10, &format!("med{i}")))
+        });
+        let full = render_markdown(&findings);
+        let full_len = full.chars().count();
+
+        for limit in (300..full_len).step_by(50) {
+            let out = render_markdown_limited(&findings, limit);
+            assert!(
+                out.chars().count() <= limit,
+                "limit {limit} exceeded: {} chars",
+                out.chars().count()
+            );
+            let has_lower_row = out.lines().any(|line| {
+                line.starts_with('|') && (line.contains("MEDIUM") || line.contains("LOW"))
+            });
+            if has_lower_row {
+                assert!(
+                    out.lines().any(|line| line.starts_with('|') && line.contains("**HIGH**")),
+                    "high finding dropped while lower severity kept at limit {limit}:\n{out}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn markdown_over_limit_keeps_summary_and_reports_omitted_findings() {
+        let findings: Vec<Finding> = (0..8)
+            .map(|i| long_finding(&format!("check-{i}"), Severity::Low, i + 1, &format!("f{i}")))
+            .collect();
+        let limit = 500;
+
+        let out = render_markdown_limited(&findings, limit);
+        assert!(out.chars().count() <= limit);
+        assert!(out.contains("**8 finding(s): 0 High, 0 Medium, 8 Low**"));
+        assert!(out.contains("finding(s) left out"));
+        assert!(out.contains("--markdown-limit 0"));
+    }
+
+    #[test]
+    fn markdown_limit_handles_non_ascii_at_boundaries_without_cutting() {
+        let findings: Vec<Finding> = (0..6)
+            .map(|i| Finding {
+                check_name: format!("check-{i}"),
+                severity: if i == 0 { Severity::High } else { Severity::Low },
+                file_path: format!("src/模块{i}.rs"),
+                line: i + 1,
+                function_name: format!(" hàm_{i} "),
+                description: format!("风险 ⚠️ {} — résumé", "é".repeat(30)),
+                rule_url: Some(format!("https://example.com/docs#check-{i}")),
+                suggestion: Some(format!("修正 🛠 {}", "工具".repeat(15))),
+            })
+            .collect();
+        let full = render_markdown(&findings);
+        let full_len = full.chars().count();
+        let refs: Vec<&Finding> = findings.iter().collect();
+        let compact_len = render_compact_markdown(&findings, &refs, 0, 0).chars().count();
+
+        let mut limits = vec![full_len, full_len - 1, compact_len, compact_len / 2, 600];
+        limits.retain(|limit| *limit >= 300);
+        limits.sort_unstable();
+        limits.dedup();
+
+        for limit in limits {
+            let out = render_markdown_limited(&findings, limit);
+            assert!(
+                out.chars().count() <= limit,
+                "limit {limit} exceeded: {} chars",
+                out.chars().count()
+            );
+            assert!(!out.contains('\u{FFFD}'), "broken multi-byte character");
+            assert!(out.contains("**6 finding(s): 1 High, 0 Medium, 5 Low**"));
+            for line in out.lines().filter(|line| line.starts_with('|')) {
+                assert!(line.ends_with('|'), "cut table row: {line}");
+                for (start, _) in line.match_indices("](") {
+                    assert!(
+                        line[start..].contains(')'),
+                        "cut link in table row: {line}"
+                    );
+                }
+            }
+        }
+    }
+
 }
