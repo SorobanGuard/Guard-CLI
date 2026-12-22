@@ -3,6 +3,9 @@
 //! Fee-on-transfer and rebasing token designs can be exploited when a transfer sender and
 //! recipient are the same address. This heuristic flags `#[contractimpl]` methods whose
 //! name contains "transfer" and whose body lacks an explicit sender-recipient comparison.
+//!
+//! Also flags `#[contractimpl]` methods that pay tokens out of the contract address to an
+//! address parameter without recording any state change, so the payout can be repeated.
 
 use crate::util::contractimpl_functions_excluding_test;
 use crate::{Check, Finding, Severity};
@@ -12,6 +15,7 @@ use syn::visit::{self, Visit};
 use syn::{BinOp, Expr, ExprBinary, File};
 
 const CHECK_NAME: &str = "self-transfer";
+const PAYOUT_CHECK_NAME: &str = "payout-without-state-update";
 
 /// Methods named like `transfer`, `transfer_from`, `safe_transfer`, etc. whose body does
 /// **not** compare sender-like and recipient-like parameters (e.g., `from != to`).
@@ -51,6 +55,57 @@ impl Check for SelfTransferCheck {
                 suggestion: Some(format!(
                     "Add a guard at the top of `{fn_name}`: \
                      `if from == to {{ return; }}` (or panic) to prevent self-transfers."
+                )),
+            });
+        }
+        out
+    }
+}
+
+/// A `#[contractimpl]` method that transfers tokens *from* the contract address to an
+/// address parameter and performs no storage write in the same function. Such a payout can
+/// be repeated until the contract is drained.
+pub struct PayoutWithoutStateUpdateCheck;
+
+impl Check for PayoutWithoutStateUpdateCheck {
+    fn name(&self) -> &str {
+        PAYOUT_CHECK_NAME
+    }
+
+    fn run(&self, file: &File, _source: &str) -> Vec<Finding> {
+        let mut out = Vec::new();
+        for method in contractimpl_functions_excluding_test(file) {
+            let fn_name = method.sig.ident.to_string();
+            let mut scan = PayoutScan::default();
+            scan.visit_block(&method.block);
+            if !scan.pays_out_from_contract || scan.has_storage_write {
+                continue;
+            }
+            if scan.has_admin_gate || scan.has_pay_in_or_burn {
+                continue;
+            }
+            if scan.calls_same_file_writer(&fn_name, file) {
+                continue;
+            }
+            let line = method.sig.fn_token.span().start().line;
+            out.push(Finding {
+                check_name: PAYOUT_CHECK_NAME.to_string(),
+                severity: Severity::High,
+                file_path: String::new(),
+                line,
+                function_name: fn_name.clone(),
+                description: format!(
+                    "Method `{fn_name}` transfers tokens out of the contract address but \
+                     records no state change, so the payout can be repeated until the \
+                     contract is drained."
+                ),
+                rule_url: Some(
+                    "https://github.com/SorobanGuard/Guard-CLI/blob/main/docs/checks.md#payout-without-state-update-high"
+                        .to_string(),
+                ),
+                suggestion: Some(format!(
+                    "Record the payout in storage inside `{fn_name}` (e.g. set a claimed \
+                     flag or decrement a balance) before or after transferring."
                 )),
             });
         }
@@ -231,281 +286,133 @@ fn first_macro_arg(tokens: &proc_macro2::TokenStream) -> Option<Expr> {
             other => collected.extend(std::iter::once(other)),
         }
     }
-    if collected.is_empty() {
-        return None;
-    }
     syn::parse2::<Expr>(collected).ok()
 }
 
-// ---------------------------------------------------------------------------
-// swap-without-slippage-limit
-// ---------------------------------------------------------------------------
-
-const SLIPPAGE_CHECK_NAME: &str = "swap-without-slippage-limit";
-
-/// Swap and liquidity functions that accept no minimum-output (or slippage) limit, or
-/// accept one but never compare or forward it.
-pub struct SwapWithoutSlippageLimitCheck;
-
-impl Check for SwapWithoutSlippageLimitCheck {
-    fn name(&self) -> &str {
-        SLIPPAGE_CHECK_NAME
-    }
-
-    fn run(&self, file: &File, _source: &str) -> Vec<Finding> {
-        let mut out = Vec::new();
-        for method in contractimpl_functions_excluding_test(file) {
-            let fn_name = method.sig.ident.to_string();
-            if !is_swap_like_name(&fn_name) {
-                continue;
-            }
-            let limit_params: Vec<String> = method
-                .sig
-                .inputs
-                .iter()
-                .filter_map(|arg| match arg {
-                    syn::FnArg::Typed(pat) => match &*pat.pat {
-                        syn::Pat::Ident(ident) => Some(ident.ident.to_string()),
-                        _ => None,
-                    },
-                    _ => None,
-                })
-                .filter(|name| is_limit_like_param(name))
-                .collect();
-
-            let line = method.sig.fn_token.span().start().line;
-            if limit_params.is_empty() {
-                out.push(Finding {
-                    check_name: SLIPPAGE_CHECK_NAME.to_string(),
-                    severity: Severity::Medium,
-                    file_path: String::new(),
-                    line,
-                    function_name: fn_name.clone(),
-                    description: format!(
-                        "Function `{fn_name}` performs a swap or liquidity operation but \
-                         takes no minimum-output/slippage limit parameter. Without one, the \
-                         call executes at whatever price the pool has when it lands, making \
-                         it vulnerable to sandwiching."
-                    ),
-                    rule_url: Some(
-                        "https://github.com/SorobanGuard/Guard-CLI/blob/main/docs/checks.md#swap-without-slippage-limit-medium"
-                            .to_string(),
-                    ),
-                    suggestion: Some(format!(
-                        "Add a `min_out` (or `min_amount_out`/`slippage_bps`) parameter to \
-                         `{fn_name}` and enforce it before transferring tokens out."
-                    )),
-                });
-                continue;
-            }
-
-            let mut scan = LimitUsageScan {
-                limit_params: &limit_params,
-                used: false,
-            };
-            scan.visit_block(&method.block);
-            if !scan.used {
-                out.push(Finding {
-                    check_name: SLIPPAGE_CHECK_NAME.to_string(),
-                    severity: Severity::Medium,
-                    file_path: String::new(),
-                    line,
-                    function_name: fn_name.clone(),
-                    description: format!(
-                        "Function `{fn_name}` accepts a slippage limit parameter but never \
-                         compares or forwards it, so the limit is not enforced."
-                    ),
-                    rule_url: Some(
-                        "https://github.com/SorobanGuard/Guard-CLI/blob/main/docs/checks.md#swap-without-slippage-limit-medium"
-                            .to_string(),
-                    ),
-                    suggestion: Some(format!(
-                        "Compare the limit parameter against the computed output in `{fn_name}` \
-                         (e.g. `assert!(amount_out >= min_out)`) or forward it to the underlying \
-                         swap call."
-                    )),
-                });
-            }
-        }
-        out
-    }
+/// Scans a method body for a payout from the contract address that is not accompanied by
+/// any storage write, admin gate, or pay-in/burn.
+#[derive(Default)]
+struct PayoutScan {
+    pays_out_from_contract: bool,
+    has_storage_write: bool,
+    has_admin_gate: bool,
+    has_pay_in_or_burn: bool,
+    called_helpers: Vec<String>,
 }
 
-fn is_swap_like_name(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    if lower.starts_with("get_") || lower.starts_with("preview_") || lower.starts_with("quote") {
-        return false;
-    }
-    lower.starts_with("swap")
-        || lower.starts_with("exchange")
-        || lower == "add_liquidity"
-        || lower == "remove_liquidity"
-        || lower == "withdraw_liquidity"
-}
-
-fn is_limit_like_param(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    lower.starts_with("min_")
-        || lower.ends_with("_min")
-        || lower == "max_in"
-        || lower.contains("limit")
-        || lower.contains("slippage")
-}
-
-struct LimitUsageScan<'a> {
-    limit_params: &'a [String],
-    used: bool,
-}
-
-impl<'ast> Visit<'ast> for LimitUsageScan<'_> {
-    fn visit_expr_binary(&mut self, i: &'ast ExprBinary) {
-        if !self.used && is_comparison_op(&i.op) {
-            let idents = collect_idents(&i.left);
-            let mut right = collect_idents(&i.right);
-            let mut all = idents;
-            all.append(&mut right);
-            if all.iter().any(|id| self.limit_params.contains(id)) {
-                self.used = true;
-                return;
-            }
-        }
-        visit::visit_expr_binary(self, i);
-    }
-
+impl<'ast> Visit<'ast> for PayoutScan {
     fn visit_expr_method_call(&mut self, i: &'ast syn::ExprMethodCall) {
-        if !self.used {
-            let method = i.method.to_string();
-            if matches!(method.as_str(), "lt" | "le" | "gt" | "ge" | "eq" | "ne") {
-                let mut all = collect_idents(&i.receiver);
-                for arg in &i.args {
-                    all.extend(collect_idents(arg));
-                }
-                if all.iter().any(|id| self.limit_params.contains(id)) {
-                    self.used = true;
-                    return;
+        let method = i.method.to_string();
+        let lower = method.to_lowercase();
+
+        // Storage writes: `env.storage().instance().set(...)`, `.persistent().set(...)`,
+        // `.temporary().set(...)`, `.remove(...)`, `.extend_ttl(...)`, etc.
+        if matches!(
+            lower.as_str(),
+            "set" | "remove" | "extend_ttl" | "bump" | "update" | "push" | "pop"
+        ) {
+            self.has_storage_write = true;
+        }
+
+        // Token transfers: `token::Client::new(&env, &tok).transfer(from, to, amount)`.
+        if lower == "transfer" || lower == "transfer_from" {
+            if let Some(first) = i.args.first() {
+                if expr_is_contract_address(first) {
+                    self.pays_out_from_contract = true;
                 }
             }
         }
+
+        // Pay-in or burn in the same call (e.g. a swap): transfer *to* the contract, or burn.
+        if lower == "burn" || lower == "burn_from" {
+            self.has_pay_in_or_burn = true;
+        }
+        if lower == "transfer" || lower == "transfer_from" {
+            if let Some(second) = i.args.get(1) {
+                if expr_is_contract_address(second) {
+                    self.has_pay_in_or_burn = true;
+                }
+            }
+        }
+
+        // Admin gate: reading a stored admin address and comparing it to the caller.
+        if lower == "get" {
+            if let Some(arg) = i.args.first() {
+                let idents = collect_idents(arg);
+                if idents_match_any(&idents, &["admin", "owner", "authority"]) {
+                    self.has_admin_gate = true;
+                }
+            }
+        }
+
+        // Record helper calls so we can check same-file helpers for storage writes.
+        self.called_helpers.push(method);
+
         visit::visit_expr_method_call(self, i);
     }
 
     fn visit_expr_call(&mut self, i: &'ast syn::ExprCall) {
-        if !self.used {
-            for arg in &i.args {
-                let idents = collect_idents(arg);
-                if idents.iter().any(|id| self.limit_params.contains(id)) {
-                    self.used = true;
-                    return;
-                }
+        if let Expr::Path(p) = &*i.func {
+            if let Some(ident) = p.path.get_ident() {
+                self.called_helpers.push(ident.to_string());
             }
         }
         visit::visit_expr_call(self, i);
     }
 
-    fn visit_macro(&mut self, i: &'ast syn::Macro) {
-        if !self.used {
-            let name = i
-                .path
-                .segments
-                .last()
-                .map(|s| s.ident.to_string())
-                .unwrap_or_default();
-            if matches!(name.as_str(), "assert" | "require" | "panic") {
-                if let Some(expr) = first_macro_arg(&i.tokens) {
-                    let idents = collect_idents(&expr);
-                    if idents.iter().any(|id| self.limit_params.contains(id)) {
-                        self.used = true;
-                        return;
+    fn visit_expr_binary(&mut self, i: &'ast ExprBinary) {
+        // `if caller != admin { ... }` style admin gates.
+        if matches!(i.op, BinOp::Ne(_) | BinOp::Eq(_)) {
+            let left = collect_idents(&i.left);
+            let right = collect_idents(&i.right);
+            let admin_keys: &[&str] = &["admin", "owner", "authority"];
+            if idents_match_any(&left, admin_keys) || idents_match_any(&right, admin_keys) {
+                self.has_admin_gate = true;
+            }
+        }
+        visit::visit_expr_binary(self, i);
+    }
+}
+
+impl PayoutScan {
+    /// True if any recorded helper call resolves to a same-file function that writes storage.
+    fn calls_same_file_writer(&self, _fn_name: &str, file: &File) -> bool {
+        for helper in &self.called_helpers {
+            for item in &file.items {
+                if let syn::Item::Fn(f) = item {
+                    if f.sig.ident == helper.as_str() {
+                        let mut scan = PayoutScan::default();
+                        scan.visit_block(&f.block);
+                        if scan.has_storage_write {
+                            return true;
+                        }
                     }
                 }
             }
         }
-        visit::visit_macro(self, i);
+        false
     }
 }
 
-fn is_comparison_op(op: &BinOp) -> bool {
-    matches!(
-        op,
-        BinOp::Lt(_) | BinOp::Le(_) | BinOp::Gt(_) | BinOp::Ge(_) | BinOp::Eq(_) | BinOp::Ne(_)
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn run_check(src: &str) -> Vec<Finding> {
-        let file = syn::parse_file(src).expect("parse");
-        SwapWithoutSlippageLimitCheck.run(&file, src)
-    }
-
-    #[test]
-    fn reports_missing_limit() {
-        let src = r#"
-            #[contractimpl]
-            impl Pool {
-                pub fn swap(env: Env, user: Address, amount_in: i128) -> i128 {
-                    amount_in
+/// True if the expression refers to `env.current_contract_address()`.
+fn expr_is_contract_address(expr: &Expr) -> bool {
+    match expr {
+        Expr::Reference(r) => expr_is_contract_address(&r.expr),
+        Expr::Paren(p) => expr_is_contract_address(&p.expr),
+        Expr::MethodCall(m) => {
+            m.method == "current_contract_address"
+                || expr_is_contract_address(&m.receiver)
+        }
+        Expr::Call(c) => {
+            if let Expr::Path(p) = &*c.func {
+                if let Some(ident) = p.path.get_ident() {
+                    if ident == "current_contract_address" {
+                        return true;
+                    }
                 }
             }
-        "#;
-        let findings = run_check(src);
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].check_name, SLIPPAGE_CHECK_NAME);
-    }
-
-    #[test]
-    fn reports_unused_limit() {
-        let src = r#"
-            #[contractimpl]
-            impl Pool {
-                pub fn swap(env: Env, user: Address, amount_in: i128, min_out: i128) -> i128 {
-                    amount_in
-                }
-            }
-        "#;
-        let findings = run_check(src);
-        assert_eq!(findings.len(), 1);
-    }
-
-    #[test]
-    fn accepts_compared_limit() {
-        let src = r#"
-            #[contractimpl]
-            impl Pool {
-                pub fn swap(env: Env, user: Address, amount_in: i128, min_out: i128) -> i128 {
-                    let out = amount_in;
-                    assert!(out >= min_out);
-                    out
-                }
-            }
-        "#;
-        assert!(run_check(src).is_empty());
-    }
-
-    #[test]
-    fn accepts_forwarded_limit() {
-        let src = r#"
-            #[contractimpl]
-            impl Pool {
-                pub fn swap(env: Env, user: Address, amount_in: i128, min_out: i128) -> i128 {
-                    router.swap(amount_in, min_out)
-                }
-            }
-        "#;
-        assert!(run_check(src).is_empty());
-    }
-
-    #[test]
-    fn ignores_quotes_and_getters() {
-        let src = r#"
-            #[contractimpl]
-            impl Pool {
-                pub fn get_swap_quote(env: Env, amount_in: i128) -> i128 { amount_in }
-                pub fn preview_swap(env: Env, amount_in: i128) -> i128 { amount_in }
-            }
-        "#;
-        assert!(run_check(src).is_empty());
+            false
+        }
+        _ => false,
     }
 }

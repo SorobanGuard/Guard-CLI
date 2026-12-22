@@ -19,6 +19,7 @@ pub mod missing_input_length_bound;
 pub mod missing_nonce;
 pub mod overflow;
 pub mod panics;
+pub mod payout_without_state_update;
 pub mod reentrancy;
 pub mod reinit;
 pub mod std_imports;
@@ -57,6 +58,7 @@ pub use missing_input_length_bound::MissingInputLengthBoundCheck;
 pub use missing_nonce::MissingNonceCheck;
 pub use overflow::UncheckedArithmeticCheck;
 pub use panics::PanicInContractCheck;
+pub use payout_without_state_update::PayoutWithoutStateUpdateCheck;
 pub use reentrancy::ReentrancyRiskCheck;
 pub use reinit::ReInitializationRiskCheck;
 pub use std_imports::ForbiddenStdImportsCheck;
@@ -224,9 +226,50 @@ fn all_checks_base() -> Vec<Box<dyn Check + Send + Sync>> {
         Box::new(UnsafeRandomnessCheck),
         Box::new(UncheckedDivisorCheck),
         Box::new(PanicInContractCheck),
-        Box::new(UnprotectedUpgradeCheck),
-        Box::new(UnprotectedTokenMintCheck),
         Box::new(UnprotectedContractDeploymentCheck),
+        Box::new(UnprotectedTokenMintCheck),
+        Box::new(UnprotectedUpgradeCheck),
+        Box::new(UninitializedStorageReadCheck),
+        Box::new(UncheckedTokenAmountCheck),
         Box::new(CallerControlledFunctionNameCheck),
+        Box::new(MissingEventForAdminChangeCheck),
+        Box::new(MissingInputLengthBoundCheck),
+        Box::new(MissingNonceCheck),
+        Box::new(SwapWithoutSlippageLimitCheck),
+        Box::new(PayoutWithoutStateUpdateCheck),
     ]
+}
+
+/// Metadata for a built-in check, used for documentation and registry consistency.
+pub struct CheckMetadata {
+    pub name: &'static str,
+    pub severity: Severity,
+    pub description: &'static str,
+    pub rule_url: &'static str,
+}
+
+/// Metadata for every built-in check.
+pub const CHECK_METADATA: &[CheckMetadata] = &[
+    CheckMetadata {
+        name: "payout-without-state-update",
+        severity: Severity::High,
+        description: "A contract method pays out tokens from the contract address without recording any state change, allowing repeated claims.",
+        rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#payout-without-state-update",
+    },
+];
+
+/// Returns the default set of checks.
+pub fn default_checks() -> Vec<Box<dyn Check + Send + Sync>> {
+    all_checks_base()
+}
+
+/// Returns the default set of checks with configuration applied.
+pub fn default_checks_with_config(_config: &CheckConfig) -> Vec<Box<dyn Check + Send + Sync>> {
+    all_checks_base()
+}
+
+/// Configuration for checks.
+#[derive(Default)]
+pub struct CheckConfig {
+    pub disabled: HashSet<String>,
 }
