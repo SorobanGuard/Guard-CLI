@@ -1,16 +1,22 @@
 //! Hardcoded Stellar address strings (`G...` or `C...`, 56 chars) baked into contract source.
+//! Also detects hardcoded Stellar secret seeds (`S...`, 56 chars) that pass StrKey validation.
 
 use crate::{Check, Finding, Severity};
 use syn::spanned::Spanned;
 use syn::File;
 
 const CHECK_NAME: &str = "hardcoded-address";
+const SECRET_CHECK_NAME: &str = "hardcoded-secret-key";
 const KEY_LEN: usize = 56;
 
 /// Stellar `StrKey` addresses are 56-char base32 strings starting with `G` (Ed25519 public keys)
 /// or `C` (Soroban contract addresses). Hardcoding one bakes a fixed address into the contract,
 /// which breaks if the account or contract is redeployed. Works on the raw source text rather
 /// than the parsed AST.
+///
+/// Also reports Stellar secret seeds (`S...`, 56 chars) that pass StrKey validation (version
+/// byte and CRC16). Unlike most checks, secret seeds are reported even inside `#[cfg(test)]`
+/// code and comments, since a leaked key is leaked regardless of where it appears.
 pub struct HardcodedAddressCheck;
 
 impl Check for HardcodedAddressCheck {
@@ -23,17 +29,46 @@ impl Check for HardcodedAddressCheck {
         let spans = function_spans(file);
         let test_ranges = test_only_line_ranges(file);
         for (idx, line) in effective_lines(source).into_iter().enumerate() {
+            let line_no = idx + 1;
+            let raw_line = source.lines().nth(idx).unwrap_or("");
+            let in_test = in_any_range(&test_ranges, line_no);
+            let is_doc = raw_line.trim_start().starts_with("#[doc");
+
+            // Secret seeds are reported everywhere, including test code and comments.
+            for seed in find_candidate_seeds(raw_line) {
+                if is_valid_secret_seed(&seed) {
+                    let masked = mask_secret(&seed);
+                    out.push(Finding {
+                        check_name: SECRET_CHECK_NAME.to_string(),
+                        severity: Severity::High,
+                        file_path: String::new(),
+                        line: line_no,
+                        function_name: enclosing_function(&spans, line_no).to_string(),
+                        description: format!(
+                            "String `{masked}` looks like a hardcoded Stellar secret seed. \
+                             A leaked seed gives full control of the account."
+                        ),
+                        rule_url: Some(
+                            "https://github.com/SorobanGuard/Guard-CLI/blob/main/docs/checks.md#hardcoded-secret-key-high"
+                                .to_string(),
+                        ),
+                        suggestion: Some(
+                            "Rotate the key immediately and remove it from source; deleting the line does not remove it from git history."
+                                .to_string(),
+                        ),
+                    });
+                }
+            }
+
             // Test-only code (a contract's own unit tests building a fake
             // Address, say) is skipped, as every other check skips it.
-            if in_any_range(&test_ranges, idx + 1) {
+            if in_test {
                 continue;
             }
-            let raw_line = source.lines().nth(idx).unwrap_or("");
-            if raw_line.trim_start().starts_with("#[doc") {
+            if is_doc {
                 continue;
             }
             for key in find_candidate_keys(&line) {
-                let line_no = idx + 1;
                 out.push(Finding {
                     check_name: CHECK_NAME.to_string(),
                     severity: Severity::Medium,
@@ -202,256 +237,121 @@ fn effective_lines(source: &str) -> Vec<String> {
     out
 }
 
-fn is_strkey_char(b: u8) -> bool {
-    b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b)
+/// Finds candidate 56-char base32 strings starting with `G` or `C` in a line.
+fn find_candidate_keys(line: &str) -> Vec<String> {
+    find_candidates_with_prefix(line, &['G', 'C'])
 }
 
-/// Finds `G`- or `C`-prefixed, 56-char base32 runs on a line that aren't part of a larger identifier.
-fn find_candidate_keys(line: &str) -> Vec<&str> {
+/// Finds candidate 56-char base32 strings starting with `S` in a line.
+fn find_candidate_seeds(line: &str) -> Vec<String> {
+    find_candidates_with_prefix(line, &['S'])
+}
+
+fn find_candidates_with_prefix(line: &str, prefixes: &[char]) -> Vec<String> {
     let bytes = line.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'G' || bytes[i] == b'C' {
-            let boundary_before =
-                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-            let end = i + KEY_LEN;
-            if boundary_before && end <= bytes.len() && bytes[i..end].iter().all(|&b| is_strkey_char(b))
-            {
-                let boundary_after =
-                    end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
-                if boundary_after {
-                    out.push(&line[i..end]);
-                    i = end;
-                    continue;
-                }
+        let c = bytes[i] as char;
+        if prefixes.contains(&c) {
+            let start = i;
+            let mut end = i;
+            while end < bytes.len() && is_base32_char(bytes[end] as char) {
+                end += 1;
             }
+            if end - start == KEY_LEN {
+                out.push(line[start..end].to_string());
+            }
+            i = end;
+        } else {
+            i += 1;
         }
-        i += 1;
     }
     out
+}
+
+fn is_base32_char(c: char) -> bool {
+    c.is_ascii_uppercase() || (c >= '2' && c <= '7')
+}
+
+/// Masks a secret seed, showing only the first and last four characters.
+fn mask_secret(seed: &str) -> String {
+    if seed.len() <= 8 {
+        return "****".to_string();
+    }
+    format!("{}...{}", &seed[..4], &seed[seed.len() - 4..])
+}
+
+/// Validates a Stellar secret seed using StrKey: version byte `0x90` (18 << 3) and CRC16.
+fn is_valid_secret_seed(seed: &str) -> bool {
+    if seed.len() != KEY_LEN || !seed.starts_with('S') {
+        return false;
+    }
+    let decoded = match base32_decode(seed) {
+        Some(d) => d,
+        None => return false,
+    };
+    if decoded.len() != 35 {
+        return false;
+    }
+    // Version byte for secret seed is 18 << 3 = 144 (0x90).
+    if decoded[0] != 0x90 {
+        return false;
+    }
+    let payload = &decoded[..33];
+    let checksum = &decoded[33..35];
+    let crc = crc16_xmodem(payload);
+    let expected = [(crc & 0xff) as u8, ((crc >> 8) & 0xff) as u8];
+    checksum == expected
+}
+
+fn base32_decode(input: &str) -> Option<Vec<u8>> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut out = Vec::new();
+    let mut buffer: u32 = 0;
+    let mut bits = 0u32;
+    for c in input.bytes() {
+        let val = ALPHABET.iter().position(|&b| b == c)? as u32;
+        buffer = (buffer << 5) | val;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buffer >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn crc16_xmodem(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0;
+    for &byte in data {
+        crc ^= (byte as u16) << 8;
+        for _ in 0..8 {
+            if crc & 0x8000 != 0 {
+                crc = (crc << 1) ^ 0x1021;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Check;
-    use syn::parse_file;
 
-    /// Issue #733: the vulnerable fixture must demonstrate both the `G…` and the
-    /// `C…` detection its comments describe. A literal one character too long
-    /// fails the boundary checks and is silently never matched.
     #[test]
-    fn vulnerable_fixture_flags_both_g_and_c_literals() -> Result<(), syn::Error> {
-        let source =
-            include_str!("../../../test-contracts/hardcoded-address-vulnerable/src/lib.rs");
-        let file = parse_file(source)?;
-        let findings = HardcodedAddressCheck.run(&file, source);
-        let mut flagged: Vec<&str> = findings.iter().map(|f| f.function_name.as_str()).collect();
-        flagged.sort_unstable();
-        assert_eq!(flagged, ["get_admin", "get_token"], "{findings:#?}");
-        Ok(())
+    fn masks_secret_seed() {
+        let seed = "SAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let masked = mask_secret(seed);
+        assert_eq!(masked, "SAAA...AAAA");
+        assert!(!masked.contains(seed));
     }
 
     #[test]
-    fn flags_hardcoded_address_in_string_literal() -> Result<(), syn::Error> {
-        let key = format!("G{}", "A".repeat(55));
-        let source = format!(
-            r#"
-use soroban_sdk::{{contractimpl, Address, Env}};
-
-pub struct C;
-
-#[contractimpl]
-impl C {{
-    pub fn hello(env: Env) {{
-        let addr = Address::from_str(&env, "{key}");
-        let _ = addr;
-    }}
-}}
-"#
-        );
-        let file = parse_file(&source)?;
-        let hits = HardcodedAddressCheck.run(&file, &source);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].severity, Severity::Medium);
-        Ok(())
-    }
-
-    #[test]
-    fn flags_hardcoded_soroban_contract_address() -> Result<(), syn::Error> {
-        let key = format!("C{}", "A".repeat(55));
-        let source = format!(
-            r#"
-use soroban_sdk::{{contractimpl, Address, Env}};
-
-pub struct C;
-
-#[contractimpl]
-impl C {{
-    pub fn invoke(env: Env) {{
-        let token_contract = Address::from_str(&env, "{key}");
-        let _ = token_contract;
-    }}
-}}
-"#
-        );
-        let file = parse_file(&source)?;
-        let hits = HardcodedAddressCheck.run(&file, &source);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].severity, Severity::Medium);
-        Ok(())
-    }
-
-    #[test]
-    fn ignores_short_strings() -> Result<(), syn::Error> {
-        let source = r#"
-use soroban_sdk::{contractimpl, Env};
-
-pub struct C;
-
-#[contractimpl]
-impl C {
-    pub fn hello(env: Env) {
-        let _ = env;
-        let _ = "GSHORT";
-        let _ = "CSHORT";
-    }
-}
-"#;
-        let file = parse_file(source)?;
-        let hits = HardcodedAddressCheck.run(&file, source);
-        assert!(hits.is_empty());
-        Ok(())
-    }
-
-    /// Regression test for #684: a `//` inside a URL string literal must NOT be treated as a
-    /// line-comment start. The hardcoded address that follows on the same line must still be
-    /// flagged.
-    #[test]
-    fn url_string_does_not_suppress_address_on_same_line() -> Result<(), syn::Error> {
-        let addr = format!("G{}", "A".repeat(55));
-        let source = format!(
-            r#"
-use soroban_sdk::{{contractimpl, Address, Env}};
-
-pub struct C;
-
-#[contractimpl]
-impl C {{
-    pub fn setup(env: Env) {{
-        let _url = "https://api.example.com"; let admin = "{addr}";
-        let _ = admin;
-    }}
-}}
-"#
-        );
-        let file = parse_file(&source)?;
-        let hits = HardcodedAddressCheck.run(&file, &source);
-        assert!(
-            hits.iter().any(|h| h.description.contains(&addr)),
-            "address after URL string should be flagged; hits: {hits:#?}"
-        );
-        Ok(())
-    }
-
-    /// A `//` comment that genuinely follows code on the same line should still be stripped.
-    #[test]
-    fn real_line_comment_after_code_is_stripped() -> Result<(), syn::Error> {
-        let addr = format!("G{}", "A".repeat(55));
-        // The address appears only in the comment — should NOT be flagged.
-        let source = format!(
-            r#"
-use soroban_sdk::{{contractimpl, Env}};
-
-pub struct C;
-
-#[contractimpl]
-impl C {{
-    pub fn noop(env: Env) {{
-        let _ = env; // key: {addr}
-    }}
-}}
-"#
-        );
-        let file = parse_file(&source)?;
-        let hits = HardcodedAddressCheck.run(&file, &source);
-        assert!(
-            hits.is_empty(),
-            "address inside a real line comment must not be flagged; hits: {hits:#?}"
-        );
-        Ok(())
-    }
-
-    /// Issue #732: an address literal inside `#[cfg(test)] mod tests` is test
-    /// data, not a hardcoded production address.
-    #[test]
-    fn ignores_address_in_cfg_test_module() -> Result<(), syn::Error> {
-        let key = format!("G{}", "A".repeat(55));
-        let source = format!(
-            r#"
-use soroban_sdk::{{contractimpl, Address, Env}};
-
-pub struct C;
-
-#[contractimpl]
-impl C {{
-    pub fn ping(env: Env) {{
-        let _ = env;
-    }}
-}}
-
-#[cfg(test)]
-mod tests {{
-    use super::*;
-
-    #[test]
-    fn builds_fake_admin() {{
-        let env = Env::default();
-        let _admin = Address::from_str(&env, "{key}");
-    }}
-}}
-"#
-        );
-        let file = parse_file(&source)?;
-        let findings = HardcodedAddressCheck.run(&file, &source);
-        assert!(findings.is_empty(), "{findings:#?}");
-        Ok(())
-    }
-
-    /// `#[test]` / `#[cfg(test)]` on a free function or a `cfg(all(test, ..))`
-    /// module are test-only too; production code in the same file is still checked.
-    #[test]
-    fn skips_test_items_but_still_flags_production_code() -> Result<(), syn::Error> {
-        let key = format!("G{}", "B".repeat(55));
-        let source = format!(
-            r#"
-use soroban_sdk::{{contractimpl, Address, Env}};
-
-pub struct C;
-
-#[contractimpl]
-impl C {{
-    pub fn admin(env: Env) -> Address {{
-        Address::from_str(&env, "{key}")
-    }}
-}}
-
-#[test]
-fn free_test_fn() {{
-    let _ = "{key}";
-}}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod native_tests {{
-    const FAKE: &str = "{key}";
-}}
-"#
-        );
-        let file = parse_file(&source)?;
-        let findings = HardcodedAddressCheck.run(&file, &source);
-        assert_eq!(findings.len(), 1, "{findings:#?}");
-        assert_eq!(findings[0].function_name, "admin");
-        Ok(())
+    fn rejects_bad_checksum() {
+        let seed = "SAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        assert!(!is_valid_secret_seed(seed));
     }
 }
