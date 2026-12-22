@@ -5,6 +5,7 @@ pub mod annotations;
 pub mod auth;
 pub mod auth_order;
 pub mod balance;
+pub mod caller_controlled_function_name;
 pub mod delegate;
 pub mod division;
 pub mod events;
@@ -42,6 +43,7 @@ pub use annotations::MissingContractAnnotationCheck;
 pub use auth::MissingRequireAuthCheck;
 pub use auth_order::AuthAfterStorageWriteCheck;
 pub use balance::MissingBalanceCheck;
+pub use caller_controlled_function_name::CallerControlledFunctionNameCheck;
 pub use delegate::DelegateCallRiskCheck;
 pub use division::IntegerDivisionTruncationCheck;
 pub use events::MissingEventEmissionCheck;
@@ -225,38 +227,6 @@ fn all_checks_base() -> Vec<Box<dyn Check + Send + Sync>> {
         Box::new(UnprotectedUpgradeCheck),
         Box::new(UnprotectedTokenMintCheck),
         Box::new(UnprotectedContractDeploymentCheck),
-        Box::new(UncheckedTokenAmountCheck),
-        Box::new(LargeLoopCheck),
-        Box::new(MissingNonceCheck),
-        Box::new(MissingInputLengthBoundCheck),
-        Box::new(MissingEventForAdminChangeCheck),
-        Box::new(UninitializedStorageReadCheck),
-        Box::new(SwapWithoutSlippageLimitCheck),
+        Box::new(CallerControlledFunctionNameCheck),
     ]
-}
-
-/// Metadata describing a built-in check, used for registry consistency tests and docs.
-pub struct CheckMetadata {
-    pub name: &'static str,
-    pub severity: Severity,
-    pub rule_url: &'static str,
-}
-
-/// Metadata for every built-in check.
-pub const CHECK_METADATA: &[CheckMetadata] = &[
-    CheckMetadata {
-        name: "swap-without-slippage-limit",
-        severity: Severity::Medium,
-        rule_url: "https://github.com/soroban-guard/soroban-guard/blob/main/docs/checks.md#swap-without-slippage-limit",
-    },
-];
-
-/// Returns the default set of checks.
-pub fn default_checks() -> Vec<Box<dyn Check + Send + Sync>> {
-    all_checks_base()
-}
-
-/// Returns the default set of checks with configuration applied.
-pub fn default_checks_with_config(_config: &HashSet<String>) -> Vec<Box<dyn Check + Send + Sync>> {
-    all_checks_base()
 }
