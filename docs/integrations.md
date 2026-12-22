@@ -1,205 +1,79 @@
 # Integrations
 
-Ready-to-copy snippets for wiring Soroban Guard into the tools you already use.
-Each integration relies on the installed `soroban-guard` binary — build it once and reuse it everywhere:
-
-```bash
-cargo build --release
-# binary: target/release/soroban-guard
-```
-
-Add `target/release/soroban-guard` to your `PATH`, or replace `soroban-guard` in the snippets below with `cargo run -p soroban-guard-cli --`.
-
----
-
-## Pre-commit hook
-
-Blocks a commit whenever any **High** finding is present. Drop the snippet into
-`.git/hooks/pre-commit` and make it executable.
-
-```bash
-#!/usr/bin/env bash
-# .git/hooks/pre-commit
-# Blocks commits when soroban-guard finds High severity issues.
-
-set -euo pipefail
-
-echo "→ Running Soroban Guard scan…"
-
-# Scan the repository root; adjust the path if your contract lives elsewhere.
-# `|| STATUS=$?` keeps set -e from aborting on a non-zero exit, so the
-# branches below are actually reachable.
-STATUS=0
-soroban-guard scan . || STATUS=$?
-
-if [ $STATUS -eq 1 ]; then
-  echo ""
-  echo "✖  Soroban Guard: High findings detected. Commit blocked."
-  echo "   Fix the issues above or suppress false positives before committing."
-  exit 1
-elif [ $STATUS -eq 2 ]; then
-  echo ""
-  echo "✖  Soroban Guard: Scan error (I/O or parse failure). Commit blocked."
-  exit 2
-fi
-
-echo "✔  Soroban Guard: No High findings. Proceeding with commit."
-exit 0
-```
-
-```bash
-chmod +x .git/hooks/pre-commit
-```
-
-> **Tip:** commit this file as `scripts/pre-commit` and document the one-time
-> `cp scripts/pre-commit .git/hooks/pre-commit` step in your `CONTRIBUTING.md` so
-> every contributor installs it.
-
----
-
 ## GitHub Actions
 
-Add a dedicated scan step early in your workflow — before the WASM build — so the
-job fails fast on High findings without wasting build minutes.
+Run `soroban-guard scan` in CI and publish a status badge for your contract's README.
 
 ```yaml
-# .github/workflows/ci.yml (add this step before your build step)
+name: soroban-guard
 
-- name: Install Rust toolchain
-  uses: actions-rust-lang/setup-rust-toolchain@v1
-  with:
-    toolchain: stable
+on:
+  push:
+    branches: [main]
+  pull_request:
 
-- name: Build soroban-guard
-  run: cargo build --release -p soroban-guard-cli
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
 
-- name: Soroban Guard scan
-  run: soroban-guard scan . --fail-on low
-  # Exit code 1 on any finding (High, Medium, or Low) — use --fail-on high
-  # (the default) to block on High findings only.
+      - name: Scan contract and write badge
+        run: soroban-guard scan . --badge guard-badge.json
+
+      - name: Publish badge to gh-pages
+        if: always()
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: .
+          keep_files: true
+          destination_dir: badges
 ```
 
-### SARIF upload for GitHub Code Scanning
+Then reference the shields.io endpoint badge in your README:
 
-If your repository has GitHub Advanced Security enabled, upload findings as SARIF
-to see them inline in pull requests:
+```markdown
+![soroban-guard](https://img.shields.io/endpoint?url=https://<owner>.github.io/<repo>/badges/guard-badge.json)
+```
+
+`--badge` writes a [shields.io endpoint](https://shields.io/badges/endpoint-badge) document:
+
+```json
+{ "schemaVersion": 1, "label": "soroban-guard", "message": "2 high", "color": "red" }
+```
+
+- The message is the highest severity present with its count (e.g. `2 high`), or `passing` when clean.
+- The colour is red for High, orange for Medium, yellow for Low, and green for none.
+- A `.svg` file name writes a self-contained SVG badge instead, with no network access.
+- The badge is written whether or not the scan fails the threshold, and can be combined with any output format.
+- A scan with errors writes `error` in grey, never `passing`.
+
+## Bitbucket Pipelines
+
+Bitbucket does not display SARIF on pull requests; it uses [Code Insights](https://support.atlassian.com/bitbucket-cloud/docs/code-insights/) reports and annotations instead. `--bitbucket` writes a single JSON document with a `report` and `annotations` matching the Code Insights REST API. The CLI makes no network calls, so upload the file with `curl`:
 
 ```yaml
-- name: Soroban Guard scan (SARIF)
-  run: soroban-guard scan . --sarif --output findings.sarif
-  # Continues even on exit 1 so the upload step runs.
-  continue-on-error: true
-
-- name: Upload SARIF to GitHub Code Scanning
-  uses: github/codeql-action/upload-sarif@v3
-  with:
-    sarif_file: findings.sarif
+pipelines:
+  default:
+    - step:
+        name: soroban-guard scan
+        script:
+          - soroban-guard scan . --bitbucket --output guard.json
+          - |
+            curl -X PUT "https://api.bitbucket.org/2.0/repositories/$BITBUCKET_REPO_FULL_NAME/commit/$BITBUCKET_COMMIT/reports/soroban-guard" \
+              -H "Authorization: Bearer $BITBUCKET_ACCESS_TOKEN" \
+              -H "Content-Type: application/json" \
+              -d "$(jq -c .report guard.json)"
+          - |
+            jq -c '.annotations[]' guard.json | while read -r annotation; do
+              curl -X POST "https://api.bitbucket.org/2.0/repositories/$BITBUCKET_REPO_FULL_NAME/commit/$BITBUCKET_COMMIT/reports/soroban-guard/annotations" \
+                -H "Authorization: Bearer $BITBUCKET_ACCESS_TOKEN" \
+                -H "Content-Type: application/json" \
+                -d "$annotation"
+            done
 ```
 
----
-
-## VS Code tasks
-
-Add a **Soroban Guard: Scan** task so you can run the scan from the Command Palette
-(`Ctrl+Shift+B` / `Cmd+Shift+B`) and see findings routed to the **Problems** panel.
-
-```jsonc
-// .vscode/tasks.json
-{
-  "version": "2.0.0",
-  "tasks": [
-    {
-      "label": "Soroban Guard: Scan",
-      "type": "shell",
-      "command": "soroban-guard scan ${workspaceFolder}",
-      "group": {
-        "kind": "build",
-        "isDefault": true
-      },
-      "presentation": {
-        "reveal": "always",
-        "panel": "shared"
-      },
-      // Pattern captures: file  line  col  severity  message
-      "problemMatcher": {
-        "owner": "soroban-guard",
-        "fileLocation": ["relative", "${workspaceFolder}"],
-        "pattern": {
-          "regexp": "^(.+):(\\d+):(\\d+):\\s+(high|medium|low)\\s+(.+)$",
-          "file": 1,
-          "line": 2,
-          "column": 3,
-          "severity": 4,
-          "message": 5
-        }
-      }
-    }
-  ]
-}
-```
-
-> **Note:** The problem matcher above assumes the plain-text output format
-> (`file:line:col: severity message`). If the terminal output format changes in a
-> future release, update the `regexp` accordingly. Use `--json` output and a
-> custom parser task if you need a stable machine-readable format.
-
----
-
-## cargo-make / Makefile
-
-### Makefile
-
-```makefile
-# Makefile
-.PHONY: guard
-
-## guard: Run Soroban Guard static analysis on the workspace.
-guard:
-	soroban-guard scan .
-```
-
-Run with:
-
-```bash
-make guard
-```
-
-### cargo-make (`Makefile.toml`)
-
-```toml
-# Makefile.toml
-[tasks.guard]
-description = "Run Soroban Guard static analysis"
-command = "soroban-guard"
-args = ["scan", "."]
-```
-
-Run with:
-
-```bash
-cargo make guard
-```
-
-Combine with other tasks using `dependencies`:
-
-```toml
-[tasks.pre-deploy]
-description = "Scan, then build the WASM artifact"
-dependencies = ["guard", "build-wasm"]
-
-[tasks.build-wasm]
-command = "cargo"
-args = ["build", "--target", "wasm32-unknown-unknown", "--release"]
-```
-
----
-
-## Exit codes quick reference
-
-| Code | Meaning | Recommended action |
-|------|---------|-------------------|
-| `0` | No High severity findings | Safe to continue |
-| `1` | At least one High finding | Block deploy / commit |
-| `2` | Scan error (I/O or parse failure) | Investigate and fix |
-
-Use `--fail-on medium` or `--fail-on low` to treat Medium and/or Low findings as blocking in security-sensitive pipelines.
+- `report` contains the title, a `PASSED` / `FAILED` result derived from `--fail-on`, and counts per severity.
+- `annotations` contain `path`, `line`, `summary`, `details`, a `HIGH` / `MEDIUM` / `LOW` severity, a `link`, and a stable `external_id` that does not change when unrelated lines shift.
+- Bitbucket limits how many annotations a report may hold and how many can be sent per request. soroban-guard keeps the most severe annotations, splits them into batches, and states in the report details how many were left out.
