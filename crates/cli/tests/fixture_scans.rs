@@ -271,10 +271,10 @@ fn ttl_fixtures() {
 
 #[test]
 fn input_length_fixtures() {
-    assert_fixture_pair("input-length", "unchecked-input-length");
+    assert_fixture_pair("input-length", "unbounded-input-length");
 }
 
 #[test]
-fn ambiguous_hash_preimage_fixtures() {
-    assert_fixture_pair("ambiguous-hash-preimage", "ambiguous-hash-preimage");
+fn multisig_threshold_unvalidated_fixtures() {
+    assert_fixture_pair("multisig-threshold-unvalidated", "multisig-threshold-unvalidated");
 }
