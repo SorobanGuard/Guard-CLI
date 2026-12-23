@@ -26,6 +26,22 @@ pub struct ScanConfig {
     /// process exits `1` when a finding at or above this severity is present.
     /// This does **not** filter findings out of the printed output.
     pub min_severity: Option<String>,
+    /// Per-severity finding-count limits for the exit gate.
+    pub limits: ScanLimits,
+}
+
+/// Per-severity finding-count limits (`[scan.limits]`).
+///
+/// A severity with a limit fails the scan only when its finding count is above
+/// the limit; a severity without one keeps following `--fail-on` /
+/// `[scan] min_severity`. The matching `--max-high` / `--max-medium` /
+/// `--max-low` flags win over these values.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScanLimits {
+    pub high: Option<usize>,
+    pub medium: Option<usize>,
+    pub low: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -221,6 +237,40 @@ mod tests {
         let (cfg, path) = load(&root).unwrap();
         assert_eq!(cfg.unwrap().scan.min_severity.as_deref(), Some("medium"));
         assert_eq!(path, Some(root.join("soroban-guard.toml")));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Issue #1261: `[scan.limits]` carries per-severity finding counts.
+    #[test]
+    fn parses_scan_limits() {
+        let root = temp_root("limits-ok");
+        fs::write(
+            root.join("soroban-guard.toml"),
+            "[scan.limits]\nhigh = 0\nmedium = 10\n",
+        )
+        .unwrap();
+
+        let (cfg, _) = load(&root).unwrap();
+        let limits = cfg.unwrap().scan.limits;
+        assert_eq!(limits.high, Some(0));
+        assert_eq!(limits.medium, Some(10));
+        assert_eq!(limits.low, None, "an unset severity has no limit");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejects_an_unknown_scan_limit_key() {
+        let root = temp_root("limits-bad");
+        fs::write(
+            root.join("soroban-guard.toml"),
+            "[scan.limits]\ncritical = 1\n",
+        )
+        .unwrap();
+
+        let err = load(&root).unwrap_err();
+        assert!(err.contains("critical"), "{err}");
 
         fs::remove_dir_all(root).unwrap();
     }

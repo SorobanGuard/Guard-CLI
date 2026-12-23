@@ -64,6 +64,15 @@ enum Commands {
         /// Exit code 1 when findings at or above this severity are found (high|medium|low, default: high)
         #[arg(long)]
         fail_on: Option<String>,
+        /// Exit 1 when more than N High findings are found (a count equal to N passes)
+        #[arg(long, value_name = "N")]
+        max_high: Option<usize>,
+        /// Exit 1 when more than N Medium findings are found (a count equal to N passes)
+        #[arg(long, value_name = "N")]
+        max_medium: Option<usize>,
+        /// Exit 1 when more than N Low findings are found (a count equal to N passes)
+        #[arg(long, value_name = "N")]
+        max_low: Option<usize>,
         /// Disable a named check (may be repeated)
         #[arg(long, value_name = "CHECK")]
         disable_check: Vec<String>,
@@ -116,9 +125,128 @@ struct ScanOptions {
     quiet: bool,
     verbose: bool,
     fail_threshold: Severity,
+    limits: SeverityLimits,
     exclude: Vec<String>,
     includes: Vec<String>,
     max_findings: usize,
+}
+
+/// Per-severity finding-count limits for the exit gate (issue #1261).
+///
+/// A severity with a limit fails the run only when its count is above the limit;
+/// a severity without one keeps following `--fail-on` exactly as before.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SeverityLimits {
+    high: Option<usize>,
+    medium: Option<usize>,
+    low: Option<usize>,
+}
+
+impl SeverityLimits {
+    /// The limit for one severity, if any.
+    fn get(&self, severity: Severity) -> Option<usize> {
+        match severity {
+            Severity::High => self.high,
+            Severity::Medium => self.medium,
+            Severity::Low => self.low,
+        }
+    }
+
+    /// Combine `[scan.limits]` with the `--max-*` flags. A flag wins over the
+    /// config value for the same severity; other severities keep the config value.
+    fn resolve(
+        config: &config::ScanLimits,
+        high: Option<usize>,
+        medium: Option<usize>,
+        low: Option<usize>,
+    ) -> Self {
+        Self {
+            high: high.or(config.high),
+            medium: medium.or(config.medium),
+            low: low.or(config.low),
+        }
+    }
+}
+
+/// Result of the exit gate: whether to exit 1, the reasons, and growth hints.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct GateOutcome {
+    failed: bool,
+    /// One line per failed severity, e.g. `failed: 12 medium findings (limit 10)`.
+    reasons: Vec<String>,
+    /// Suggest a tighter limit when a count sits well below its limit.
+    hints: Vec<String>,
+}
+
+fn severity_label(severity: Severity) -> &'static str {
+    match severity {
+        Severity::High => "high",
+        Severity::Medium => "medium",
+        Severity::Low => "low",
+    }
+}
+
+fn finding_noun(count: usize) -> &'static str {
+    if count == 1 {
+        "finding"
+    } else {
+        "findings"
+    }
+}
+
+/// Decide the exit status for a scan (issue #1261).
+///
+/// Every severity with a limit is compared against that limit: a count **above**
+/// the limit fails, a count **equal** to it passes. Every severity without a
+/// limit keeps the `--fail-on` rule: any finding at or above the threshold fails.
+/// Counts cover the full result set, so `--max-findings` only affects what the
+/// terminal prints.
+fn evaluate_gate(
+    findings: &[Finding],
+    fail_threshold: Severity,
+    limits: &SeverityLimits,
+) -> GateOutcome {
+    let (high, medium, low) = severity_counts(findings);
+    let mut outcome = GateOutcome::default();
+
+    for (severity, count) in [
+        (Severity::High, high),
+        (Severity::Medium, medium),
+        (Severity::Low, low),
+    ] {
+        let label = severity_label(severity);
+        match limits.get(severity) {
+            Some(limit) => {
+                if count > limit {
+                    outcome.failed = true;
+                    outcome.reasons.push(format!(
+                        "failed: {count} {label} {} (limit {limit})",
+                        finding_noun(count)
+                    ));
+                } else if limit > 0 && count * 2 <= limit {
+                    // At half the limit or below: suggest tightening it so limits
+                    // shrink as the codebase improves instead of staying stale.
+                    outcome.hints.push(format!(
+                        "hint: {count} {label} {} is well under the {limit} limit — \
+                         consider lowering --max-{label} to {count}",
+                        finding_noun(count)
+                    ));
+                }
+            }
+            None => {
+                if count > 0 && severity <= fail_threshold {
+                    outcome.failed = true;
+                    outcome.reasons.push(format!(
+                        "failed: {count} {label} {} at or above --fail-on {}",
+                        finding_noun(count),
+                        severity_label(fail_threshold)
+                    ));
+                }
+            }
+        }
+    }
+
+    outcome
 }
 
 /// Whether scan results should be printed. `--quiet` suppresses output only while the
@@ -138,7 +266,8 @@ fn run_scan(
     match scan_directory_with_checks(&opts.path, &opts.exclude, &opts.includes, active_checks) {
         Ok((results, files_scanned, files_skipped, _check_panics)) => {
             let findings: Vec<Finding> = results.into_iter().flat_map(|r| r.findings).collect();
-            let should_fail = findings.iter().any(|f| f.severity <= opts.fail_threshold);
+            let gate = evaluate_gate(&findings, opts.fail_threshold, &opts.limits);
+            let should_fail = gate.failed;
 
             // Produce the serialized payload for the selected structured format,
             // then emit it via a single shared write-or-print path (Issue #430).
@@ -189,6 +318,17 @@ fn run_scan(
                     opts.path.display().to_string(),
                     truncated,
                 );
+            }
+
+            // Explain a failing gate on stderr, so it is shown even under `--quiet`
+            // and never pollutes stdout for `--json` / `--sarif` consumers.
+            for reason in &gate.reasons {
+                eprintln!("{}", reason.red().bold());
+            }
+            if !opts.quiet {
+                for hint in &gate.hints {
+                    eprintln!("{}", hint.dimmed());
+                }
             }
 
             if opts.verbose {
@@ -309,6 +449,9 @@ fn main() {
             include,
             exclude,
             fail_on,
+            max_high,
+            max_medium,
+            max_low,
             disable_check,
             watch,
             no_clear,
@@ -422,6 +565,7 @@ fn main() {
                 quiet,
                 verbose,
                 fail_threshold,
+                limits: SeverityLimits::resolve(&cfg.scan.limits, max_high, max_medium, max_low),
                 exclude: exclude.clone(),
                 includes: include.clone(),
                 max_findings,
@@ -643,6 +787,14 @@ const STARTER_CONFIG: &str = r#"# Soroban Guard project defaults.
 # Fail the scan when findings at or above this severity are present.
 # Allowed values: "high", "medium", "low".
 min_severity = "high"
+
+[scan.limits]
+# Allow a fixed number of findings per severity instead of all-or-nothing.
+# A count above the limit fails the scan; a count equal to it passes. A severity
+# without a limit follows min_severity. --max-high/--max-medium/--max-low win
+# over these values.
+# high = 0
+# medium = 10
 
 [checks]
 # Check names to skip entirely, as shown by `soroban-guard list-checks`.
@@ -1738,6 +1890,156 @@ mod tests {
         let passing = [sample_finding("some-check", Severity::Low, 1)];
         let passes_high = passing.iter().any(|f| f.severity <= Severity::High);
         assert!(!should_print_results(true, passes_high));
+    }
+
+    // ── per-severity limits (#1261) ──────────────────────────────────────────
+
+    fn findings_with(severity: Severity, count: usize) -> Vec<Finding> {
+        (0..count)
+            .map(|i| sample_finding("some-check", severity, i + 1))
+            .collect()
+    }
+
+    #[test]
+    fn limit_equal_to_count_passes_and_one_above_fails() {
+        let limits = SeverityLimits {
+            high: Some(1),
+            ..SeverityLimits::default()
+        };
+
+        let at_limit = evaluate_gate(&findings_with(Severity::High, 1), Severity::High, &limits);
+        assert!(
+            !at_limit.failed,
+            "a count equal to the limit must pass: {at_limit:?}"
+        );
+        assert!(at_limit.reasons.is_empty());
+
+        let above = evaluate_gate(&findings_with(Severity::High, 2), Severity::High, &limits);
+        assert!(above.failed);
+        assert_eq!(above.reasons, vec!["failed: 2 high findings (limit 1)"]);
+    }
+
+    #[test]
+    fn zero_limit_fails_on_the_first_finding() {
+        let limits = SeverityLimits {
+            high: Some(0),
+            medium: Some(0),
+            low: Some(0),
+        };
+
+        let outcome = evaluate_gate(&findings_with(Severity::Medium, 1), Severity::High, &limits);
+        assert!(outcome.failed);
+        assert_eq!(
+            outcome.reasons,
+            vec!["failed: 1 medium finding (limit 0)"],
+            "singular wording for one finding"
+        );
+
+        // A scan with no findings is always below a limit of zero.
+        let empty = evaluate_gate(&[], Severity::High, &limits);
+        assert!(!empty.failed, "{empty:?}");
+    }
+
+    #[test]
+    fn limited_severity_ignores_fail_on() {
+        // `--fail-on low` would fail on a High finding, but the High limit of 2 wins.
+        let limits = SeverityLimits {
+            high: Some(2),
+            ..SeverityLimits::default()
+        };
+        let outcome = evaluate_gate(&findings_with(Severity::High, 2), Severity::Low, &limits);
+        assert!(!outcome.failed, "{outcome:?}");
+    }
+
+    #[test]
+    fn unlimited_severity_still_follows_fail_on() {
+        let limits = SeverityLimits {
+            high: Some(10),
+            ..SeverityLimits::default()
+        };
+        let outcome = evaluate_gate(
+            &findings_with(Severity::Medium, 1),
+            Severity::Medium,
+            &limits,
+        );
+        assert!(outcome.failed);
+        assert_eq!(
+            outcome.reasons,
+            vec!["failed: 1 medium finding at or above --fail-on medium"]
+        );
+    }
+
+    #[test]
+    fn cli_flags_override_config_limits_per_severity() {
+        let config_limits = config::ScanLimits {
+            high: Some(5),
+            medium: Some(10),
+            low: None,
+        };
+
+        let resolved = SeverityLimits::resolve(&config_limits, Some(0), None, Some(2));
+        assert_eq!(
+            resolved.high,
+            Some(0),
+            "the flag wins over the config value"
+        );
+        assert_eq!(
+            resolved.medium,
+            Some(10),
+            "config value kept when no flag is set"
+        );
+        assert_eq!(
+            resolved.low,
+            Some(2),
+            "a flag fills a severity the config leaves unset"
+        );
+    }
+
+    #[test]
+    fn limits_count_every_finding_even_when_display_is_capped() {
+        let findings = findings_with(Severity::Medium, 12);
+        let limits = SeverityLimits {
+            medium: Some(10),
+            ..SeverityLimits::default()
+        };
+
+        let (display, truncated) = truncate(&findings, 5);
+        assert_eq!(display.len(), 5);
+        assert_eq!(truncated, 7);
+
+        let outcome = evaluate_gate(&findings, Severity::High, &limits);
+        assert!(outcome.failed);
+        assert_eq!(
+            outcome.reasons,
+            vec!["failed: 12 medium findings (limit 10)"]
+        );
+    }
+
+    #[test]
+    fn suggests_a_lower_limit_when_well_under() {
+        let limits = SeverityLimits {
+            medium: Some(10),
+            ..SeverityLimits::default()
+        };
+        let outcome = evaluate_gate(&findings_with(Severity::Medium, 3), Severity::High, &limits);
+        assert!(!outcome.failed);
+        assert_eq!(outcome.hints.len(), 1, "{outcome:?}");
+        assert!(
+            outcome.hints[0].contains("--max-medium to 3"),
+            "{}",
+            outcome.hints[0]
+        );
+    }
+
+    #[test]
+    fn no_hint_when_the_count_is_close_to_the_limit() {
+        let limits = SeverityLimits {
+            medium: Some(10),
+            ..SeverityLimits::default()
+        };
+        let outcome = evaluate_gate(&findings_with(Severity::Medium, 9), Severity::High, &limits);
+        assert!(!outcome.failed);
+        assert!(outcome.hints.is_empty(), "{outcome:?}");
     }
 
     // ── parse_fail_on ────────────────────────────────────────────────────────
