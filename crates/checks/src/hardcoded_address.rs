@@ -1,5 +1,6 @@
 //! Hardcoded Stellar address strings (`G...` or `C...`, 56 chars) baked into contract source.
 
+use crate::util::{classify_strkey, StrKeyKind};
 use crate::{Check, Finding, Severity};
 use syn::spanned::Spanned;
 use syn::File;
@@ -34,29 +35,108 @@ impl Check for HardcodedAddressCheck {
             }
             for key in find_candidate_keys(&line) {
                 let line_no = idx + 1;
-                out.push(Finding {
-                    check_name: CHECK_NAME.to_string(),
-                    severity: Severity::Medium,
-                    file_path: String::new(),
-                    line: line_no,
-                    function_name: enclosing_function(&spans, line_no).to_string(),
-                    description: format!(
-                        "String literal `{key}` looks like a hardcoded Stellar public key. \
-                         Pass addresses in as contract parameters or configuration instead of \
-                         baking them into source."
-                    ),
-                    rule_url: Some(
-                        "https://github.com/SorobanGuard/Guard-CLI/blob/main/docs/checks.md#hardcoded-address-medium"
-                            .to_string(),
-                    ),
-                    suggestion: Some(
-                        "Accept the address as a contract parameter or read it from storage instead of hardcoding."
-                            .to_string(),
-                    ),
-                });
+                let function_name = enclosing_function(&spans, line_no).to_string();
+                match classify_strkey(key) {
+                    Some(StrKeyKind::Account) => out.push(Finding {
+                        check_name: CHECK_NAME.to_string(),
+                        severity: Severity::Medium,
+                        file_path: String::new(),
+                        line: line_no,
+                        function_name,
+                        description: format!(
+                            "String literal `{key}` looks like a hardcoded Stellar account address. \
+                             Pass addresses in as contract parameters or configuration instead of \
+                             baking them into source."
+                        ),
+                        rule_url: Some(
+                            "https://github.com/SorobanGuard/Guard-CLI/blob/main/docs/checks.md#hardcoded-address-medium"
+                                .to_string(),
+                        ),
+                        suggestion: Some(
+                            "Accept the address as a contract parameter or read it from storage instead of hardcoding."
+                                .to_string(),
+                        ),
+                    }),
+                    Some(StrKeyKind::Contract) => out.push(Finding {
+                        check_name: CHECK_NAME.to_string(),
+                        severity: Severity::Medium,
+                        file_path: String::new(),
+                        line: line_no,
+                        function_name,
+                        description: format!(
+                            "String literal `{key}` looks like a hardcoded Soroban contract address. \
+                             Pass addresses in as contract parameters or configuration instead of \
+                             baking them into source."
+                        ),
+                        rule_url: Some(
+                            "https://github.com/SorobanGuard/Guard-CLI/blob/main/docs/checks.md#hardcoded-address-medium"
+                                .to_string(),
+                        ),
+                        suggestion: Some(
+                            "Accept the address as a contract parameter or read it from storage instead of hardcoding."
+                                .to_string(),
+                        ),
+                    }),
+                    None => {
+                        // Not a valid StrKey (bad checksum or not an address at all).
+                        // A mistyped address is only worth flagging when it is passed
+                        // to `Address::from_str` / `Address::from_string`, where it
+                        // will fail at runtime.
+                        if is_invalid_checksum_candidate(key)
+                            && passed_to_address_parser(&line, key)
+                        {
+                            out.push(Finding {
+                                check_name: CHECK_NAME.to_string(),
+                                severity: Severity::Low,
+                                file_path: String::new(),
+                                line: line_no,
+                                function_name,
+                                description: format!(
+                                    "String literal `{key}` looks like a Stellar address but has an \
+                                     invalid StrKey checksum; `Address::from_str` will fail at runtime."
+                                ),
+                                rule_url: Some(
+                                    "https://github.com/SorobanGuard/Guard-CLI/blob/main/docs/checks.md#hardcoded-address-low"
+                                        .to_string(),
+                                ),
+                                suggestion: Some(
+                                    "Check the address for typos, or accept it as a contract parameter instead of hardcoding."
+                                        .to_string(),
+                                ),
+                            });
+                        }
+                    }
+                }
             }
         }
         out
+    }
+}
+
+/// True when `key` is a 56-char `G`/`C` base32 string whose version byte is valid
+/// but whose CRC16 checksum does not match (i.e. a mistyped address).
+fn is_invalid_checksum_candidate(key: &str) -> bool {
+    crate::util::strkey_checksum_valid(key) == Some(false)
+}
+
+/// True when `key` appears as an argument to `Address::from_str` or
+/// `Address::from_string` on the same line.
+fn passed_to_address_parser(line: &str, key: &str) -> bool {
+    let Some(pos) = line.find(key) else {
+        return false;
+    };
+    let before = &line[..pos];
+    let has_call = before.contains("Address::from_str") || before.contains("Address::from_string");
+    if !has_call {
+        return false;
+    }
+    // The call must not have been closed before the literal.
+    let last_open = before.rfind('(');
+    let last_close = before.rfind(')');
+    match (last_open, last_close) {
+        (Some(open), Some(close)) => open > close,
+        (Some(_), None) => true,
+        _ => false,
     }
 }
 
@@ -253,9 +333,14 @@ mod tests {
         Ok(())
     }
 
+    /// A valid account address (version byte `G`, correct CRC16).
+    const VALID_ACCOUNT: &str = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7";
+    /// A valid contract address (version byte `C`, correct CRC16).
+    const VALID_CONTRACT: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+
     #[test]
     fn flags_hardcoded_address_in_string_literal() -> Result<(), syn::Error> {
-        let key = format!("G{}", "A".repeat(55));
+        let key = VALID_ACCOUNT;
         let source = format!(
             r#"
 use soroban_sdk::{{contractimpl, Address, Env}};
@@ -275,12 +360,17 @@ impl C {{
         let hits = HardcodedAddressCheck.run(&file, &source);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].severity, Severity::Medium);
+        assert!(
+            hits[0].description.contains("Stellar account address"),
+            "{}",
+            hits[0].description
+        );
         Ok(())
     }
 
     #[test]
     fn flags_hardcoded_soroban_contract_address() -> Result<(), syn::Error> {
-        let key = format!("C{}", "A".repeat(55));
+        let key = VALID_CONTRACT;
         let source = format!(
             r#"
 use soroban_sdk::{{contractimpl, Address, Env}};
@@ -300,6 +390,94 @@ impl C {{
         let hits = HardcodedAddressCheck.run(&file, &source);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].severity, Severity::Medium);
+        assert!(
+            hits[0].description.contains("Soroban contract address"),
+            "{}",
+            hits[0].description
+        );
+        Ok(())
+    }
+
+    /// A one-character typo in a valid address is not reported by default.
+    #[test]
+    fn one_char_typo_is_suppressed_by_default() -> Result<(), syn::Error> {
+        let mut typo = VALID_ACCOUNT.to_string();
+        typo.replace_range(10..11, "B");
+        let source = format!(
+            r#"
+use soroban_sdk::{{contractimpl, Env}};
+
+pub struct C;
+
+#[contractimpl]
+impl C {{
+    pub fn hello(env: Env) {{
+        let _ = env;
+        let _ = "{typo}";
+    }}
+}}
+"#
+        );
+        let file = parse_file(&source)?;
+        let hits = HardcodedAddressCheck.run(&file, &source);
+        assert!(hits.is_empty(), "{hits:#?}");
+        Ok(())
+    }
+
+    /// A one-character typo passed to `Address::from_str` is reported as Low.
+    #[test]
+    fn one_char_typo_passed_to_from_str_is_low() -> Result<(), syn::Error> {
+        let mut typo = VALID_ACCOUNT.to_string();
+        typo.replace_range(10..11, "B");
+        let source = format!(
+            r#"
+use soroban_sdk::{{contractimpl, Address, Env}};
+
+pub struct C;
+
+#[contractimpl]
+impl C {{
+    pub fn hello(env: Env) {{
+        let addr = Address::from_str(&env, "{typo}");
+        let _ = addr;
+    }}
+}}
+"#
+        );
+        let file = parse_file(&source)?;
+        let hits = HardcodedAddressCheck.run(&file, &source);
+        assert_eq!(hits.len(), 1, "{hits:#?}");
+        assert_eq!(hits[0].severity, Severity::Low);
+        assert!(
+            hits[0].description.contains("invalid StrKey checksum"),
+            "{}",
+            hits[0].description
+        );
+        Ok(())
+    }
+
+    /// The all-`A` placeholder from the issue is not a valid address and is not reported.
+    #[test]
+    fn all_a_placeholder_is_not_reported() -> Result<(), syn::Error> {
+        let key = format!("G{}", "A".repeat(55));
+        let source = format!(
+            r#"
+use soroban_sdk::{{contractimpl, Env}};
+
+pub struct C;
+
+#[contractimpl]
+impl C {{
+    pub fn hello(env: Env) {{
+        let _ = env;
+        let _ = "{key}";
+    }}
+}}
+"#
+        );
+        let file = parse_file(&source)?;
+        let hits = HardcodedAddressCheck.run(&file, &source);
+        assert!(hits.is_empty(), "{hits:#?}");
         Ok(())
     }
 
@@ -330,7 +508,7 @@ impl C {
     /// flagged.
     #[test]
     fn url_string_does_not_suppress_address_on_same_line() -> Result<(), syn::Error> {
-        let addr = format!("G{}", "A".repeat(55));
+        let addr = VALID_ACCOUNT;
         let source = format!(
             r#"
 use soroban_sdk::{{contractimpl, Address, Env}};
@@ -358,7 +536,7 @@ impl C {{
     /// A `//` comment that genuinely follows code on the same line should still be stripped.
     #[test]
     fn real_line_comment_after_code_is_stripped() -> Result<(), syn::Error> {
-        let addr = format!("G{}", "A".repeat(55));
+        let addr = VALID_ACCOUNT;
         // The address appears only in the comment — should NOT be flagged.
         let source = format!(
             r#"
@@ -387,7 +565,7 @@ impl C {{
     /// data, not a hardcoded production address.
     #[test]
     fn ignores_address_in_cfg_test_module() -> Result<(), syn::Error> {
-        let key = format!("G{}", "A".repeat(55));
+        let key = VALID_ACCOUNT;
         let source = format!(
             r#"
 use soroban_sdk::{{contractimpl, Address, Env}};
@@ -423,7 +601,7 @@ mod tests {{
     /// module are test-only too; production code in the same file is still checked.
     #[test]
     fn skips_test_items_but_still_flags_production_code() -> Result<(), syn::Error> {
-        let key = format!("G{}", "B".repeat(55));
+        let key = VALID_ACCOUNT;
         let source = format!(
             r#"
 use soroban_sdk::{{contractimpl, Address, Env}};

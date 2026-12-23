@@ -243,6 +243,37 @@ mod integration {
         assert_eq!(pat_ident_name(&pat), None);
         Ok(())
     }
+
+    #[test]
+    fn crc16_xmodem_matches_known_vectors() {
+        assert_eq!(crc16_xmodem(b"123456789"), 0x31C3);
+        assert_eq!(crc16_xmodem(b""), 0x0000);
+    }
+
+    #[test]
+    fn strkey_status_accepts_valid_account_and_contract_addresses() {
+        // Well-known valid StrKey values (checksums verified by the SDK).
+        let account = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7";
+        let contract = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+        assert_eq!(strkey_status(account), StrKeyStatus::Valid(AddressKind::Account));
+        assert_eq!(strkey_status(contract), StrKeyStatus::Valid(AddressKind::Contract));
+    }
+
+    #[test]
+    fn strkey_status_flags_a_one_character_typo_as_invalid_checksum() {
+        let account = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7";
+        // Flip the final character to another base32 symbol.
+        let mut typo = account.to_string();
+        typo.pop();
+        typo.push('A');
+        assert_eq!(strkey_status(&typo), StrKeyStatus::InvalidChecksum);
+    }
+
+    #[test]
+    fn strkey_status_rejects_the_all_a_placeholder() {
+        let placeholder = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        assert_eq!(strkey_status(placeholder), StrKeyStatus::NotAnAddress);
+    }
 }
 
 /// Does the receiver chain of `expr` contain a call to `.<method>()`? Walks back through
@@ -315,6 +346,95 @@ pub(crate) fn receiver_chain_contains_temporary(expr: &Expr) -> bool {
 /// Does the receiver chain of `expr` contain a call to `.persistent()`?
 pub(crate) fn receiver_chain_contains_persistent(expr: &Expr) -> bool {
     receiver_chain_contains(expr, "persistent")
+}
+
+/// Which kind of Stellar address a valid StrKey encodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressKind {
+    /// A `G...` account (ed25519 public key) address.
+    Account,
+    /// A `C...` contract address.
+    Contract,
+}
+
+/// Result of validating a candidate string as a Stellar StrKey address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrKeyStatus {
+    /// A well-formed StrKey with a valid version byte and checksum.
+    Valid(AddressKind),
+    /// Shaped like an address (right length, alphabet and version byte) but the
+    /// CRC16-XModem checksum does not match — e.g. a mistyped address.
+    InvalidChecksum,
+    /// Not an address at all: wrong length, non-base32 characters, or an
+    /// unsupported version byte.
+    NotAnAddress,
+}
+
+/// CRC16-XModem (poly 0x1021, init 0x0000, no reflection, no final xor).
+fn crc16_xmodem(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0;
+    for &byte in data {
+        crc ^= (byte as u16) << 8;
+        for _ in 0..8 {
+            if crc & 0x8000 != 0 {
+                crc = (crc << 1) ^ 0x1021;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+/// Decode an unpadded RFC 4648 base32 string (alphabet `A-Z2-7`). Returns `None`
+/// on any character outside the alphabet or a trailing partial group that
+/// carries non-zero padding bits.
+fn base32_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 5 / 8);
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for ch in s.bytes() {
+        let value = match ch {
+            b'A'..=b'Z' => ch - b'A',
+            b'2'..=b'7' => ch - b'2' + 26,
+            _ => return None,
+        };
+        buffer = (buffer << 5) | value as u32;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    // Leftover bits must be zero padding.
+    if bits > 0 && buffer != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+/// Validate `candidate` as a Stellar StrKey address: base32 of a version byte,
+/// a 32-byte payload and a little-endian CRC16-XModem checksum (35 bytes total).
+pub fn strkey_status(candidate: &str) -> StrKeyStatus {
+    let Some(decoded) = base32_decode(candidate) else {
+        return StrKeyStatus::NotAnAddress;
+    };
+    if decoded.len() != 35 {
+        return StrKeyStatus::NotAnAddress;
+    }
+    let kind = match decoded[0] {
+        0x30 => AddressKind::Account,
+        0x10 => AddressKind::Contract,
+        _ => return StrKeyStatus::NotAnAddress,
+    };
+    let expected = crc16_xmodem(&decoded[..33]);
+    let actual = u16::from_le_bytes([decoded[33], decoded[34]]);
+    if expected == actual {
+        StrKeyStatus::Valid(kind)
+    } else {
+        StrKeyStatus::InvalidChecksum
+    }
 }
 
 /// Is `name` one of the Soroban SDK cross-contract call entry points —
