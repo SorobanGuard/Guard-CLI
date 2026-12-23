@@ -23,6 +23,7 @@ impl Check for LargeLoopCheck {
                 for (line, loop_type) in loop_visitor.loops {
                     findings.push(Finding {
                         check_name: CHECK_NAME.to_string(),
+                        related: Vec::new(),
                         severity: Severity::Medium,
                         file_path: String::new(),
                         line,

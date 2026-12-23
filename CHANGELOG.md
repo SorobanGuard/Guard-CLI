@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Findings can carry related source locations (`related` in `--json`, `note:`
+  lines in the terminal, `relatedLocations` in SARIF) so `reentrancy-risk`,
+  `auth-after-storage-write`, `unbounded-vec-growth` and `symbol-key-collision`
+  show both halves of the problem.
 - Inline `// soroban-guard: allow(check-name)` suppression annotations.
 - `examples/all-findings` demo contract that intentionally triggers every default check.
 - crates.io publishing metadata and release process documentation.

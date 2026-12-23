@@ -51,6 +51,7 @@ impl Check for MissingBalanceCheck {
                 if !guarded {
                     out.push(Finding {
                         check_name: CHECK_NAME.to_string(),
+                        related: Vec::new(),
                         severity: Severity::High,
                         file_path: String::new(),
                         line: transfer_pos.0,

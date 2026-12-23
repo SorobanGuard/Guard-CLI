@@ -4,7 +4,7 @@
 use crate::util::{
     contractimpl_functions_excluding_test, is_storage_mutation_call, receiver_is_auth_gate,
 };
-use crate::{Check, Finding, Severity};
+use crate::{Check, Finding, RelatedLocation, Severity};
 use std::collections::HashSet;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
@@ -50,6 +50,7 @@ impl Check for AuthAfterStorageWriteCheck {
                         suggestion: Some(format!(
                             "Move the `require_auth()` call to the very first line of `{fn_name}`."
                         )),
+                        related: vec![RelatedLocation::new(auth, "require_auth() called here")],
                     });
                 }
             }
@@ -218,6 +219,28 @@ impl C {
 "#);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].check_name, CHECK_NAME);
+    }
+
+    /// Issue #1260: the finding names both the write (primary) and the late auth
+    /// call (related).
+    #[test]
+    fn reports_the_write_and_the_late_auth_call() {
+        let hits = run(r#"
+use soroban_sdk::{contractimpl, Address, Env};
+pub struct C;
+#[contractimpl]
+impl C {
+    pub fn transfer(env: Env, from: Address, amount: i128) {
+        env.storage().persistent().set(&0, &amount);
+        from.require_auth();
+    }
+}
+"#);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line, 7, "primary line is the storage write");
+        assert_eq!(hits[0].related.len(), 1, "{hits:#?}");
+        assert_eq!(hits[0].related[0].line, 8, "related line is require_auth()");
+        assert_eq!(hits[0].related[0].message, "require_auth() called here");
     }
 
     #[test]

@@ -12,7 +12,7 @@
 //! the same key name are **not** flagged — each impl block is checked in
 //! isolation because different contracts have separate storage namespaces.
 
-use crate::{Check, Finding, Severity};
+use crate::{Check, Finding, RelatedLocation, Severity};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{File, Lit, Macro};
@@ -92,7 +92,10 @@ fn emit_findings(symbol_keys: &KeyMap, findings: &mut Vec<Finding>) {
             .filter(|(_, _, _, source)| seen_sources.insert(source.as_str()))
             .collect();
         if distinct.len() > 1 {
-            for (pos, line, fn_name, _) in distinct.iter().skip(1) {
+            // The first distinct use is the key's established line; every later use
+            // of the same value points back at it.
+            let first_use_line = distinct[0].1;
+            for (_pos, line, fn_name, _) in distinct.iter().skip(1) {
                 let loc = if fn_name.is_empty() {
                     "module level".to_string()
                 } else {
@@ -105,8 +108,7 @@ fn emit_findings(symbol_keys: &KeyMap, findings: &mut Vec<Finding>) {
                     line: *line,
                     function_name: loc,
                     description: format!(
-                        "Duplicate symbol key `{}` found at position {}",
-                        key, pos
+                        "Duplicate symbol key `{key}` already used on line {first_use_line}"
                     ),
                     rule_url: Some(
                         "https://github.com/SorobanGuard/Guard-CLI/blob/main/docs/checks.md#symbol-key-collision-medium"
@@ -117,6 +119,10 @@ fn emit_findings(symbol_keys: &KeyMap, findings: &mut Vec<Finding>) {
                          `Symbol::new(…, \"{key}\")` usages to a unique key to avoid \
                          accidental storage slot collisions."
                     )),
+                    related: vec![RelatedLocation::new(
+                        first_use_line,
+                        format!("key `{key}` first used here"),
+                    )],
                 });
             }
         }
@@ -427,10 +433,15 @@ impl Contract {
         assert_eq!(findings.len(), 1, "{findings:#?}");
         assert_eq!(findings[0].function_name, "old_admin");
         assert_eq!(findings[0].line, 15);
+        // Issue #1260: the wording names the line, not a column position, and the
+        // first use of the key is attached as a related location.
         assert_eq!(
             findings[0].description,
-            format!("Duplicate symbol key `bal` found at position {}", 16)
+            "Duplicate symbol key `bal` already used on line 11"
         );
+        assert_eq!(findings[0].related.len(), 1, "{findings:#?}");
+        assert_eq!(findings[0].related[0].line, 11);
+        assert_eq!(findings[0].related[0].message, "key `bal` first used here");
     }
 
     /// Regression test for issue #695: two *unrelated* `#[contractimpl]` blocks in the same

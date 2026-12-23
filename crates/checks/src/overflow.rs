@@ -200,6 +200,7 @@ impl Visit<'_> for ArithVisitor<'_> {
             let severity = infer_severity(i);
             self.out.push(Finding {
                 check_name: CHECK_NAME.to_string(),
+                related: Vec::new(),
                 severity,
                 file_path: String::new(),
                 line: i.span().start().line,

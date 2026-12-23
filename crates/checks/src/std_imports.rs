@@ -78,6 +78,7 @@ impl Check for ForbiddenStdImportsCheck {
 fn push_finding(out: &mut Vec<Finding>, idx: usize, trimmed: &str) {
     out.push(Finding {
         check_name: CHECK_NAME.to_string(),
+        related: Vec::new(),
         severity: Severity::High,
         file_path: String::new(),
         line: idx + 1,

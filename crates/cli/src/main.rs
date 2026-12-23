@@ -5,7 +5,9 @@ use clap_complete::{generate, Shell};
 use colored::Colorize;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 use soroban_guard_analyzer::{is_ignored_path, scan_directory_with_checks, ScanError};
-use soroban_guard_checks::{default_checks, default_checks_with_config, Finding, Severity};
+use soroban_guard_checks::{
+    default_checks, default_checks_with_config, Finding, RelatedLocation, Severity,
+};
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
@@ -693,7 +695,7 @@ fn build_sarif(findings: &[Finding], files_skipped: usize) -> serde_json::Value 
     let results = findings
         .iter()
         .map(|finding| {
-            serde_json::json!({
+            let mut result = serde_json::json!({
                 "ruleId": finding.check_name,
                 "level": severity_to_sarif_level(finding.severity),
                 "message": { "text": finding.description },
@@ -703,7 +705,28 @@ fn build_sarif(findings: &[Finding], files_skipped: usize) -> serde_json::Value 
                         "region": { "startLine": finding.line }
                     }
                 }]
-            })
+            });
+            // Related places (issue #1260) become SARIF `relatedLocations`, which
+            // GitHub code scanning renders as links next to the primary location.
+            if !finding.related.is_empty() {
+                let related: Vec<serde_json::Value> = finding
+                    .related
+                    .iter()
+                    .enumerate()
+                    .map(|(index, location)| {
+                        serde_json::json!({
+                            "id": index + 1,
+                            "message": { "text": location.message },
+                            "physicalLocation": {
+                                "artifactLocation": { "uri": finding.file_path },
+                                "region": { "startLine": location.line }
+                            }
+                        })
+                    })
+                    .collect();
+                result["relatedLocations"] = serde_json::Value::Array(related);
+            }
+            result
         })
         .collect::<Vec<_>>();
 
@@ -1208,6 +1231,14 @@ fn print_pretty(
             if let Some(suggestion) = &f.suggestion {
                 println!("         {} {}", "suggestion:".dimmed(), suggestion);
             }
+            for related in &f.related {
+                println!(
+                    "         {} {} (line {})",
+                    "note:".dimmed(),
+                    related.message,
+                    related.line
+                );
+            }
             if let Some(url) = &f.rule_url {
                 let link = hyperlink(url, url.as_str());
                 println!("         {} {}", "docs:".dimmed(), link);
@@ -1241,6 +1272,7 @@ mod tests {
     fn sample_finding(check_name: &str, severity: Severity, line: usize) -> Finding {
         Finding {
             check_name: check_name.to_string(),
+            related: Vec::new(),
             severity,
             file_path: "src/lib.rs".to_string(),
             line,
@@ -1255,6 +1287,7 @@ mod tests {
     fn sarif_payload_has_expected_schema_and_result() {
         let findings = vec![Finding {
             check_name: "missing-require-auth".to_string(),
+            related: Vec::new(),
             severity: Severity::High,
             file_path: "src/lib.rs".to_string(),
             line: 10,
@@ -1290,6 +1323,7 @@ mod tests {
             "https://github.com/SorobanGuard/Guard-CLI/blob/main/docs/checks.md#missing-require-auth-high";
         let findings = vec![Finding {
             check_name: "missing-require-auth".to_string(),
+            related: Vec::new(),
             severity: Severity::High,
             file_path: "src/lib.rs".to_string(),
             line: 10,
@@ -1304,11 +1338,72 @@ mod tests {
         assert_eq!(payload["findings"][0]["rule_url"], rule_url);
     }
 
+    /// Issue #1260: `related` appears in `--json` only when a check filled it in.
+    #[test]
+    fn json_payload_omits_empty_related_and_includes_it_when_set() {
+        let plain = vec![sample_finding("reentrancy-risk", Severity::High, 10)];
+        let payload: serde_json::Value =
+            serde_json::from_str(&json_payload(&plain, 1, 0).unwrap()).unwrap();
+        assert!(
+            payload["findings"][0].get("related").is_none(),
+            "empty related must be omitted from JSON: {payload}"
+        );
+
+        let mut with_related = vec![sample_finding("reentrancy-risk", Severity::High, 10)];
+        with_related[0].related = vec![RelatedLocation::new(9, "storage written here")];
+        let payload: serde_json::Value =
+            serde_json::from_str(&json_payload(&with_related, 1, 0).unwrap()).unwrap();
+        assert_eq!(payload["findings"][0]["related"][0]["line"], 9);
+        assert_eq!(
+            payload["findings"][0]["related"][0]["message"],
+            "storage written here"
+        );
+    }
+
+    /// Issue #1260: related places become SARIF `relatedLocations`.
+    #[test]
+    fn sarif_maps_related_locations() {
+        let mut finding = sample_finding("unbounded-vec-growth", Severity::Medium, 8);
+        finding.related = vec![
+            RelatedLocation::new(7, "Vec read from storage here"),
+            RelatedLocation::new(9, "Vec written back here"),
+        ];
+
+        let payload = build_sarif(&[finding], 0);
+        let related = &payload["runs"][0]["results"][0]["relatedLocations"];
+        assert_eq!(related[0]["id"], 1);
+        assert_eq!(related[0]["message"]["text"], "Vec read from storage here");
+        assert_eq!(related[0]["physicalLocation"]["region"]["startLine"], 7);
+        assert_eq!(related[1]["id"], 2);
+        assert_eq!(related[1]["message"]["text"], "Vec written back here");
+        assert_eq!(related[1]["physicalLocation"]["region"]["startLine"], 9);
+        assert_eq!(
+            related[0]["physicalLocation"]["artifactLocation"]["uri"],
+            "src/lib.rs"
+        );
+    }
+
+    /// A finding without related places must not grow a `relatedLocations` key.
+    #[test]
+    fn sarif_omits_related_locations_when_empty() {
+        let payload = build_sarif(
+            &[sample_finding("missing-require-auth", Severity::High, 1)],
+            0,
+        );
+        assert!(
+            payload["runs"][0]["results"][0]
+                .get("relatedLocations")
+                .is_none(),
+            "empty related must not add relatedLocations: {payload}"
+        );
+    }
+
     #[test]
     fn json_payload_includes_summary_keys() {
         let findings = vec![
             Finding {
                 check_name: "missing-require-auth".to_string(),
+                related: Vec::new(),
                 severity: Severity::High,
                 file_path: "src/lib.rs".to_string(),
                 line: 10,
@@ -1319,6 +1414,7 @@ mod tests {
             },
             Finding {
                 check_name: "unchecked-arithmetic".to_string(),
+                related: Vec::new(),
                 severity: Severity::Medium,
                 file_path: "src/lib.rs".to_string(),
                 line: 20,
@@ -1343,6 +1439,7 @@ mod tests {
     fn json_payload_includes_tool_metadata_and_schema_version() {
         let findings = vec![Finding {
             check_name: "missing-require-auth".to_string(),
+            related: Vec::new(),
             severity: Severity::High,
             file_path: "src/lib.rs".to_string(),
             line: 10,
@@ -1380,6 +1477,7 @@ mod tests {
     fn sarif_written_to_file_when_output_provided() {
         let findings = vec![Finding {
             check_name: "missing-require-auth".to_string(),
+            related: Vec::new(),
             severity: Severity::High,
             file_path: "src/lib.rs".to_string(),
             line: 10,
@@ -1416,6 +1514,7 @@ mod tests {
         let findings = vec![
             Finding {
                 check_name: "missing-require-auth".to_string(),
+                related: Vec::new(),
                 severity: Severity::High,
                 file_path: "src/lib.rs".to_string(),
                 line: 10,
@@ -1426,6 +1525,7 @@ mod tests {
             },
             Finding {
                 check_name: "unchecked-arithmetic".to_string(),
+                related: Vec::new(),
                 severity: Severity::Medium,
                 file_path: "src/lib.rs".to_string(),
                 line: 20,
@@ -1505,6 +1605,7 @@ mod tests {
         let findings = vec![
             Finding {
                 check_name: "high-check".to_string(),
+                related: Vec::new(),
                 severity: Severity::High,
                 file_path: "src/lib.rs".to_string(),
                 line: 1,
@@ -1515,6 +1616,7 @@ mod tests {
             },
             Finding {
                 check_name: "medium-check".to_string(),
+                related: Vec::new(),
                 severity: Severity::Medium,
                 file_path: "src/lib.rs".to_string(),
                 line: 2,

@@ -43,6 +43,7 @@ impl<'ast> Visit<'ast> for TokenAmountVisitor {
                 if !has_amount_guard(_block) {
                     self.findings.push(Finding {
                         check_name: CHECK_NAME.to_string(),
+                        related: Vec::new(),
                         severity: Severity::Medium,
                         file_path: String::new(),
                         line: node.method.span().start().line,

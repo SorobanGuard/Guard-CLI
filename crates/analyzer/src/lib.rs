@@ -303,23 +303,6 @@ fn is_suppressed(finding: &Finding, suppressions: &Suppressions, fn_spans: &[FnS
     ))
 }
 
-/// The path relative to `root` shown in findings: the bare file name when `root`
-/// itself is a single file, otherwise the path stripped of the `root` prefix.
-/// Shared by every scan entry point so the copies of this logic can't drift (issue #630).
-fn file_label(path: &Path, root: &Path) -> String {
-    if root.is_file() {
-        path.file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string()
-    } else {
-        path.strip_prefix(root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .to_string()
-    }
-}
-
 /// Drop only findings that are identical in everything a reader would use to tell
 /// them apart. Keying on `(file, line, check_name)` alone collapsed distinct
 /// same-line findings from checks that legitimately report more than once per line
@@ -710,25 +693,7 @@ fn path_to_report_string(path: &Path) -> String {
 
 /// Label a finding's file relative to the scan root (or by file name when the
 /// root is itself a file).
-fn file_label(path: &Path, root: &Path) -> String {
-    if root.is_file() {
-        path.file_name()
-            .map(Path::new)
-            .map(path_to_report_string)
-            .unwrap_or_default()
-    } else {
-        path_to_report_string(path.strip_prefix(root).unwrap_or(path))
-    }
-}
-
-/// Report-friendly path: lossy UTF-8 with `/` separators on every platform.
-fn path_to_report_string(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace(std::path::MAIN_SEPARATOR, "/")
-}
-
-/// Label a finding's file relative to the scan root (or by file name when the
-/// root is itself a file).
+/// Shared by every scan entry point so the copies of this logic can't drift (issue #630).
 fn file_label(path: &Path, root: &Path) -> String {
     if root.is_file() {
         path.file_name()
@@ -1442,6 +1407,7 @@ mod tests {
         fn run(&self, _file: &syn::File, _src: &str) -> Vec<Finding> {
             vec![Finding {
                 check_name: "ok-check".into(),
+                related: Vec::new(),
                 severity: soroban_guard_checks::Severity::Low,
                 file_path: String::new(),
                 line: 1,
@@ -1742,6 +1708,7 @@ impl C {
         // as some checks emit.
         let finding = Finding {
             check_name: "unchecked-divisor".to_string(),
+            related: Vec::new(),
             severity: soroban_guard_checks::Severity::High,
             file_path: String::new(),
             line: 8,
@@ -1827,6 +1794,7 @@ mod dedup_tests {
         fn run(&self, _file: &syn::File, _src: &str) -> Vec<Finding> {
             let f = Finding {
                 check_name: "dup-check".into(),
+                related: Vec::new(),
                 severity: Severity::Low,
                 file_path: String::new(),
                 line: 1,
@@ -1872,6 +1840,7 @@ mod dedup_tests {
             vec![
                 Finding {
                     check_name: "reversed-check".into(),
+                    related: Vec::new(),
                     severity: Severity::Low,
                     file_path: String::new(),
                     line: 20,
@@ -1882,6 +1851,7 @@ mod dedup_tests {
                 },
                 Finding {
                     check_name: "reversed-check".into(),
+                    related: Vec::new(),
                     severity: Severity::Low,
                     file_path: String::new(),
                     line: 5,
@@ -1946,6 +1916,7 @@ mod dedup_tests {
         fn run(&self, _file: &syn::File, _src: &str) -> Vec<Finding> {
             let base = Finding {
                 check_name: "distinct-same-line".into(),
+                related: Vec::new(),
                 severity: Severity::Medium,
                 file_path: String::new(),
                 line: 3,

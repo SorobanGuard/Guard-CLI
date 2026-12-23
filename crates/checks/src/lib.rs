@@ -108,6 +108,32 @@ impl Ord for Severity {
     }
 }
 
+/// A second place in the source that explains a finding.
+///
+/// Several checks report a relationship between two places — a storage write and
+/// the later external call, both uses of a colliding key, and so on. The primary
+/// `Finding::line` stays the place a reader should fix; a `RelatedLocation` adds
+/// the other half of the story.
+///
+/// Related locations never take part in de-duplication or suppression: both stay
+/// tied to the primary `line` (see `dedup_findings` in the analyzer).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct RelatedLocation {
+    /// 1-based source line of the related place.
+    pub line: usize,
+    /// Short note shown next to the line, e.g. `storage written here`.
+    pub message: String,
+}
+
+impl RelatedLocation {
+    pub fn new(line: usize, message: impl Into<String>) -> Self {
+        Self {
+            line,
+            message: message.into(),
+        }
+    }
+}
+
 /// One issue reported by a check.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Finding {
@@ -124,6 +150,12 @@ pub struct Finding {
     /// One-liner fix hint shown in pretty output and included in `--json`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suggestion: Option<String>,
+    /// Secondary source locations that help a reader understand this finding.
+    ///
+    /// Empty for most checks. Omitted from `--json` output when empty, so the
+    /// key only appears for findings that actually have related places.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related: Vec<RelatedLocation>,
 }
 
 /// A static analyzer check implemented against a parsed `syn::File`.
@@ -147,7 +179,7 @@ pub trait Check {
 ///         check_name: "a".into(), severity: Severity::High,
 ///         file_path: "src/foo.rs".into(), line: 1,
 ///         function_name: "f".into(), description: "d".into(),
-///         rule_url: None, suggestion: None,
+///         rule_url: None, suggestion: None, related: Vec::new(),
 ///     },
 /// ];
 /// let grouped = group_by_file(&findings);
@@ -175,7 +207,7 @@ pub fn group_by_file<'a>(findings: &'a [Finding]) -> BTreeMap<&'a str, Vec<&'a F
 ///         check_name: "a".into(), severity: Severity::Low,
 ///         file_path: "src/lib.rs".into(), line: 1,
 ///         function_name: "f".into(), description: "d".into(),
-///         rule_url: None, suggestion: None,
+///         rule_url: None, suggestion: None, related: Vec::new(),
 ///     },
 /// ];
 /// let grouped = group_by_severity(&findings);

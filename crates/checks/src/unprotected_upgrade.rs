@@ -37,6 +37,7 @@ impl Check for UnprotectedUpgradeCheck {
                 if unprotected {
                     out.push(Finding {
                         check_name: CHECK_NAME.to_string(),
+                        related: Vec::new(),
                         severity: Severity::High,
                         file_path: String::new(),
                         line: sensitive_line.unwrap_or_else(|| method.sig.fn_token.span().start().line),

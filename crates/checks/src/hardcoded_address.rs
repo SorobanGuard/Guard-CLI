@@ -36,6 +36,7 @@ impl Check for HardcodedAddressCheck {
                 let line_no = idx + 1;
                 out.push(Finding {
                     check_name: CHECK_NAME.to_string(),
+                    related: Vec::new(),
                     severity: Severity::Medium,
                     file_path: String::new(),
                     line: line_no,

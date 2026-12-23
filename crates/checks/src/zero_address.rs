@@ -207,6 +207,7 @@ impl Check for MissingZeroAddressCheck {
             }
             out.push(Finding {
                 check_name: CHECK_NAME.to_string(),
+                related: Vec::new(),
                 severity: Severity::Medium,
                 file_path: String::new(),
                 line: method.sig.ident.span().start().line,

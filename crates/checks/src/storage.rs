@@ -134,6 +134,7 @@ impl Visit<'_> for StorageVisitor<'_> {
         if is_temporary_get_unchecked(i) {
             self.out.push(Finding {
                 check_name: CHECK_NAME.to_string(),
+                related: Vec::new(),
                 severity: Severity::Medium,
                 file_path: String::new(),
                 line: i.span().start().line,
@@ -156,6 +157,7 @@ impl Visit<'_> for StorageVisitor<'_> {
         if is_temporary_storage_mutation(i) {
             self.out.push(Finding {
                 check_name: CHECK_NAME.to_string(),
+                related: Vec::new(),
                 severity: Severity::Medium,
                 file_path: String::new(),
                 line: i.span().start().line,
@@ -186,6 +188,7 @@ impl Visit<'_> for StorageVisitor<'_> {
         {
             self.out.push(Finding {
                 check_name: CHECK_NAME.to_string(),
+                related: Vec::new(),
                 severity: Severity::Medium,
                 file_path: String::new(),
                 line: i.span().start().line,

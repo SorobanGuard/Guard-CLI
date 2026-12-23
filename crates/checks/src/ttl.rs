@@ -46,6 +46,7 @@ impl Check for MissingTtlExtensionCheck {
                 }
                 out.push(Finding {
                     check_name: CHECK_NAME.to_string(),
+                    related: Vec::new(),
                     severity: Severity::Low,
                     file_path: String::new(),
                     line,

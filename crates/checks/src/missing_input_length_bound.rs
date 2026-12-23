@@ -23,6 +23,7 @@ impl Check for MissingInputLengthBoundCheck {
                     if !has_length_check(&method.block, &param_name) {
                         findings.push(Finding {
                             check_name: CHECK_NAME.to_string(),
+                            related: Vec::new(),
                             severity: Severity::Medium,
                             file_path: String::new(),
                             line: method.sig.fn_token.span().start().line,
