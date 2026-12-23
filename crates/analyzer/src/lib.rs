@@ -3,6 +3,8 @@
 //! Each [`Check`](soroban_guard_checks::Check) runs independently on the same parsed file;
 //! findings are concatenated with no shared mutable state between checks.
 
+pub mod fingerprint;
+
 use rayon::prelude::*;
 use serde::Serialize;
 use soroban_guard_checks::util::contractimpl_functions_with_type_excluding_test;
@@ -63,6 +65,8 @@ pub enum ScanError {
     },
     #[error("Invalid glob pattern `{pattern}`: {reason}")]
     InvalidGlobPattern { pattern: String, reason: String },
+    #[error("invalid SOURCE_DATE_EPOCH `{0}`: expected a non-negative integer")]
+    InvalidSourceDateEpoch(String),
     /// A WalkDir traversal error (e.g. permission-denied on a subdirectory).
     /// The scan is incomplete and must not be treated as clean.
     #[error("Directory traversal error at {path}: {reason}")]
@@ -166,12 +170,42 @@ impl CheckPanicReport {
     }
 }
 
+#[derive(Clone)]
+struct Suppression {
+    check: String,
+    target: SuppressionTarget,
+    until: Option<(i64, String)>,
+    reason: Option<String>,
+}
+
+#[derive(Clone)]
+enum SuppressionTarget {
+    Line(usize),
+    Function {
+        impl_type: String,
+        function_name: String,
+    },
+}
+
 #[derive(Default)]
 struct Suppressions {
-    line_checks: HashSet<(usize, String)>,
-    /// Keyed on `(impl_type, function_name, check_name)` so a suppression above one
-    /// `#[contractimpl]` method doesn't also silence a same-named method on a different type.
-    function_checks: HashSet<(String, String, String)>,
+    rules: Vec<Suppression>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpiredSuppression {
+    pub file_path: String,
+    pub line: usize,
+    pub check_name: String,
+    pub function_name: String,
+    pub note: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedAllow {
+    checks: Vec<String>,
+    reason: Option<String>,
+    until: Option<String>,
 }
 
 fn has_generated_file_header(path: &Path) -> Result<bool, std::io::Error> {
@@ -199,19 +233,50 @@ fn has_generated_file_header(path: &Path) -> Result<bool, std::io::Error> {
 /// Parses `// soroban-guard: allow(a, b)`. Whitespace is optional after `//` and on
 /// either side of `:` (`//soroban-guard:allow(x)` and `//  soroban-guard : allow(x)` are
 /// accepted); `///` and `//!` doc comments are not suppressions.
-fn parse_allow_checks(line: &str) -> Option<Vec<String>> {
+fn parse_allow_checks(line: &str) -> Option<ParsedAllow> {
     let rest = line.trim_start().strip_prefix("//")?.trim_start();
     let rest = rest.strip_prefix("soroban-guard")?.trim_start();
     let rest = rest.strip_prefix(':')?.trim_start();
     let rest = rest.strip_prefix("allow(")?;
-    let (inside, _) = rest.split_once(')')?;
+    let (inside, attributes) = rest.split_once(')')?;
     let checks: Vec<String> = inside
         .split(',')
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(ToOwned::to_owned)
         .collect();
-    (!checks.is_empty()).then_some(checks)
+    if checks.is_empty() {
+        return None;
+    }
+
+    let mut reason = None;
+    let mut until = None;
+    let mut tail = attributes.trim();
+    while !tail.is_empty() {
+        tail = tail.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        if tail.is_empty() {
+            break;
+        }
+        let (key, value) = tail.split_once('=')?;
+        let value = value.trim_start();
+        let value = value.strip_prefix('"')?;
+        let end = value.find('"')?;
+        let parsed = value[..end].to_owned();
+        match key.trim() {
+            "reason" => reason = Some(parsed),
+            "until" => until = Some(parsed),
+            _ => {}
+        }
+        tail = &value[end + 1..];
+        if !tail.is_empty() && !tail.trim_start().starts_with(',') && !tail.starts_with(' ') {
+            return None;
+        }
+    }
+    Some(ParsedAllow {
+        checks,
+        reason,
+        until,
+    })
 }
 
 /// Index of the first line at or after `from` that carries actual code, skipping the
@@ -225,14 +290,47 @@ fn next_substantive_line(lines: &[&str], from: usize) -> Option<usize> {
     })
 }
 
-fn parse_suppressions(source: &str, fn_spans: &[FnSpan]) -> Suppressions {
+fn parse_suppressions(
+    source: &str,
+    fn_spans: &[FnSpan],
+    file_path: &str,
+    current_day: i64,
+    warn_expiring_days: Option<u64>,
+) -> Suppressions {
     let lines: Vec<&str> = source.lines().collect();
     let mut suppressions = Suppressions::default();
 
     for (idx, line) in lines.iter().enumerate() {
-        let Some(checks) = parse_allow_checks(line) else {
+        let Some(parsed) = parse_allow_checks(line) else {
             continue;
         };
+        let until = match parsed.until.as_deref() {
+            Some(raw) => match parse_date(raw) {
+                Some(date) => Some((date, raw.to_owned())),
+                None => {
+                    eprintln!(
+                        "warning: invalid suppression date `{raw}` at {file_path}:{}; suppression ignored",
+                        idx + 1
+                    );
+                    continue;
+                }
+            },
+            None => None,
+        };
+        if let (Some((date, raw)), Some(days)) = (until.as_ref(), warn_expiring_days) {
+            if *date >= current_day && (*date - current_day) as u64 <= days {
+                eprintln!(
+                    "warning: suppression for {} at {file_path}:{} expires on {raw}{}",
+                    parsed.checks.join(", "),
+                    idx + 1,
+                    parsed
+                        .reason
+                        .as_deref()
+                        .map(|reason| format!(" (reason: {reason})"))
+                        .unwrap_or_default()
+                );
+            }
+        }
         let Some(target_idx) = next_substantive_line(&lines, idx + 1) else {
             continue;
         };
@@ -241,83 +339,150 @@ fn parse_suppressions(source: &str, fn_spans: &[FnSpan]) -> Suppressions {
         // the method starts on - never by scanning the raw text for `"fn "`, which also
         // matches comments, string literals, and type positions.
         if let Some(span) = fn_spans.iter().find(|s| s.start_line == target_line_number) {
-            for check in checks {
-                suppressions.function_checks.insert((
-                    span.impl_type.clone(),
-                    span.function_name.clone(),
+            suppressions
+                .rules
+                .extend(parsed.checks.into_iter().map(|check| Suppression {
                     check,
-                ));
-            }
+                    target: SuppressionTarget::Function {
+                        impl_type: span.impl_type.clone(),
+                        function_name: span.function_name.clone(),
+                    },
+                    until: until.clone(),
+                    reason: parsed.reason.clone(),
+                }));
         } else {
-            for check in checks {
-                suppressions.line_checks.insert((target_line_number, check));
-            }
+            suppressions
+                .rules
+                .extend(parsed.checks.into_iter().map(|check| Suppression {
+                    check,
+                    target: SuppressionTarget::Line(target_line_number),
+                    until: until.clone(),
+                    reason: parsed.reason.clone(),
+                }));
         }
     }
 
     suppressions
 }
 
-fn is_suppressed(finding: &Finding, suppressions: &Suppressions, fn_spans: &[FnSpan]) -> bool {
-    if suppressions
-        .line_checks
-        .contains(&(finding.line, finding.check_name.clone()))
-    {
-        return true;
+fn suppression_matches(suppression: &Suppression, finding: &Finding, fn_spans: &[FnSpan]) -> bool {
+    if suppression.check != finding.check_name {
+        return false;
     }
-    let impl_type = fn_spans
-        .iter()
-        .find(|s| {
-            // When a check leaves function_name empty (e.g. unchecked-divisor,
-            // symbol-key-collision, mutable-global-state), fall back to line-range
-            // containment so a function-scoped suppression above the enclosing method
-            // still silences the finding.
-            (finding.function_name.is_empty() || s.function_name == finding.function_name)
-                && s.start_line <= finding.line
-                && finding.line <= s.end_line
-        })
-        .map(|s| s.impl_type.clone())
-        .unwrap_or_default();
-
-    // When the finding has an empty function_name (some checks intentionally omit it),
-    // look up the suppression using the actual function name from the span so the
-    // function_checks key matches what parse_suppressions inserted.
-    let lookup_fn_name = if finding.function_name.is_empty() {
-        fn_spans
-            .iter()
-            .find(|s| {
-                s.impl_type == impl_type
-                    && s.start_line <= finding.line
-                    && finding.line <= s.end_line
-            })
-            .map(|s| s.function_name.as_str())
-            .unwrap_or("")
-    } else {
-        finding.function_name.as_str()
-    };
-
-    suppressions.function_checks.contains(&(
-        impl_type,
-        lookup_fn_name.to_string(),
-        finding.check_name.clone(),
-    ))
+    match &suppression.target {
+        SuppressionTarget::Line(line) => *line == finding.line,
+        SuppressionTarget::Function {
+            impl_type,
+            function_name,
+        } => fn_spans.iter().any(|span| {
+            span.impl_type == *impl_type
+                && span.function_name == *function_name
+                && span.start_line <= finding.line
+                && finding.line <= span.end_line
+                && (finding.function_name.is_empty() || finding.function_name == span.function_name)
+        }),
+    }
 }
 
-/// The path relative to `root` shown in findings: the bare file name when `root`
-/// itself is a single file, otherwise the path stripped of the `root` prefix.
-/// Shared by every scan entry point so the copies of this logic can't drift (issue #630).
-fn file_label(path: &Path, root: &Path) -> String {
-    if root.is_file() {
-        path.file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string()
-    } else {
-        path.strip_prefix(root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .to_string()
+enum SuppressionDecision {
+    Hidden,
+    Expired(String),
+    None,
+}
+
+fn suppression_decision(
+    finding: &Finding,
+    suppressions: &Suppressions,
+    fn_spans: &[FnSpan],
+    current_day: i64,
+) -> SuppressionDecision {
+    let matching = suppressions
+        .rules
+        .iter()
+        .filter(|suppression| suppression_matches(suppression, finding, fn_spans));
+    let mut expired = Vec::new();
+    for suppression in matching {
+        match &suppression.until {
+            Some((date, raw)) if current_day > *date => {
+                let mut note = format!("expired suppression until={raw}");
+                if let Some(reason) = suppression.reason.as_deref() {
+                    note.push_str(&format!(" reason=\"{reason}\""));
+                }
+                expired.push(note);
+            }
+            _ => return SuppressionDecision::Hidden,
+        }
     }
+    match expired.into_iter().next() {
+        Some(note) => SuppressionDecision::Expired(note),
+        None => SuppressionDecision::None,
+    }
+}
+
+fn parse_date(value: &str) -> Option<i64> {
+    if value.len() != 10
+        || !value.bytes().enumerate().all(|(index, byte)| {
+            matches!(index, 4 | 7) && byte == b'-'
+                || !matches!(index, 4 | 7) && byte.is_ascii_digit()
+        })
+    {
+        return None;
+    }
+    let mut parts = value.split('-');
+    let year: i64 = parts.next()?.parse().ok()?;
+    let month: i64 = parts.next()?.parse().ok()?;
+    let day: i64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&month) {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if !(1..=days_in_month).contains(&day) {
+        return None;
+    }
+    Some(days_from_civil(year, month, day))
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let shifted_month = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146097 + day_of_era - 719468
+}
+
+fn current_utc_day() -> Result<i64, ScanError> {
+    let epoch_seconds = match std::env::var("SOURCE_DATE_EPOCH") {
+        Ok(value) => value
+            .parse::<u64>()
+            .map_err(|_| ScanError::InvalidSourceDateEpoch(value))?,
+        Err(std::env::VarError::NotPresent) => std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+        Err(std::env::VarError::NotUnicode(value)) => {
+            return Err(ScanError::InvalidSourceDateEpoch(
+                value.to_string_lossy().to_string(),
+            ))
+        }
+    };
+    Ok((epoch_seconds / 86_400) as i64)
+}
+
+#[cfg(test)]
+fn is_suppressed(finding: &Finding, suppressions: &Suppressions, fn_spans: &[FnSpan]) -> bool {
+    // Kept as a small helper for existing unit-level suppression checks.
+    matches!(
+        suppression_decision(finding, suppressions, fn_spans, i64::MIN),
+        SuppressionDecision::Hidden
+    )
 }
 
 /// Drop only findings that are identical in everything a reader would use to tell
@@ -384,9 +549,10 @@ fn scan_error_path(err: &ScanError) -> PathBuf {
         | ScanError::Parse { path, .. }
         | ScanError::CheckPanic { path, .. }
         | ScanError::Traversal { path, .. } => path.clone(),
-        ScanError::Io(_) | ScanError::InvalidGlobPattern { .. } | ScanError::Multiple(_) => {
-            PathBuf::new()
-        }
+        ScanError::Io(_)
+        | ScanError::InvalidGlobPattern { .. }
+        | ScanError::InvalidSourceDateEpoch(_)
+        | ScanError::Multiple(_) => PathBuf::new(),
     }
 }
 
@@ -557,7 +723,9 @@ fn run_checks_for_file(
     path: &Path,
     root: &Path,
     checks: &[Box<dyn Check + Send + Sync>],
-) -> Result<(Vec<Finding>, Vec<ScanError>), ScanError> {
+    current_day: i64,
+    warn_expiring_days: Option<u64>,
+) -> Result<(Vec<Finding>, Vec<ScanError>, Vec<ExpiredSuppression>), ScanError> {
     let content = std::fs::read_to_string(path).map_err(|e| ScanError::IoRead {
         path: path.to_path_buf(),
         source: e,
@@ -568,10 +736,17 @@ fn run_checks_for_file(
     })?;
     let file_label = file_label(path, root);
     let fn_spans = build_fn_spans(&syn_file);
-    let suppressions = parse_suppressions(&content, &fn_spans);
+    let suppressions = parse_suppressions(
+        &content,
+        &fn_spans,
+        &file_label,
+        current_day,
+        warn_expiring_days,
+    );
 
     let mut findings: Vec<Finding> = Vec::new();
     let mut check_panics: Vec<ScanError> = Vec::new();
+    let mut expired_suppressions = Vec::new();
     for check in checks {
         let check_name = check.name().to_string();
         match catch_unwind(AssertUnwindSafe(|| check.run(&syn_file, &content))) {
@@ -579,10 +754,22 @@ fn run_checks_for_file(
                 for finding in &mut hits {
                     finding.file_path.clone_from(&file_label);
                 }
-                findings.extend(
-                    hits.into_iter()
-                        .filter(|finding| !is_suppressed(finding, &suppressions, &fn_spans)),
-                );
+                for finding in hits {
+                    match suppression_decision(&finding, &suppressions, &fn_spans, current_day) {
+                        SuppressionDecision::Hidden => {}
+                        SuppressionDecision::None => findings.push(finding),
+                        SuppressionDecision::Expired(note) => {
+                            expired_suppressions.push(ExpiredSuppression {
+                                file_path: finding.file_path.clone(),
+                                line: finding.line,
+                                check_name: finding.check_name.clone(),
+                                function_name: finding.function_name.clone(),
+                                note,
+                            });
+                            findings.push(finding);
+                        }
+                    }
+                }
             }
             Err(payload) => {
                 let message = if let Some(msg) = payload.downcast_ref::<&str>() {
@@ -604,7 +791,7 @@ fn run_checks_for_file(
     findings.sort_by_key(|f| f.line);
     suppress_redundant_division_finding(&mut findings);
     dedup_findings(&mut findings);
-    Ok((findings, check_panics))
+    Ok((findings, check_panics, expired_suppressions))
 }
 
 /// Findings for a single source file.
@@ -634,22 +821,26 @@ pub fn scan_directory(
     excludes: &[String],
     includes: &[String],
 ) -> Result<(Vec<Finding>, usize, usize, Vec<ScanError>), ScanError> {
+    let current_day = current_utc_day()?;
     let root = canonicalize_root(root)?;
     let checks = default_checks();
     let (paths, files_skipped) = collect_rust_paths(&root, excludes, includes)?;
     let files_scanned = paths.len();
 
-    let (collected, panics): (Vec<Vec<Finding>>, Vec<Vec<ScanError>>) = collect_scan_results(
+    let per_file = collect_scan_results(
         paths
             .par_iter()
-            .map(|path| run_checks_for_file(path, &root, &checks))
+            .map(|path| run_checks_for_file(path, &root, &checks, current_day, None))
             .collect(),
-    )?
-    .into_iter()
-    .unzip();
-
-    let mut findings: Vec<Finding> = collected.into_iter().flatten().collect();
-    let check_panics: Vec<ScanError> = panics.into_iter().flatten().collect();
+    )?;
+    let mut findings: Vec<Finding> = per_file
+        .iter()
+        .flat_map(|(findings, _, _)| findings.iter().cloned())
+        .collect();
+    let check_panics: Vec<ScanError> = per_file
+        .into_iter()
+        .flat_map(|(_, panics, _)| panics)
+        .collect();
 
     findings.sort_by(|a, b| {
         a.file_path
@@ -672,6 +863,33 @@ pub fn scan_directory_with_checks(
     includes: &[String],
     checks: &[Box<dyn Check + Send + Sync>],
 ) -> Result<(Vec<FileScanResult>, usize, usize, Vec<ScanError>), ScanError> {
+    let (results, files_scanned, files_skipped, check_panics, _) =
+        scan_directory_with_checks_and_expiry(root, excludes, includes, checks, None)?;
+    Ok((results, files_scanned, files_skipped, check_panics))
+}
+
+/// Like [`scan_directory_with_checks`], with optional warnings for suppressions
+/// whose expiry date falls within the supplied number of days.
+///
+/// The returned tuple includes a fifth element containing each expired suppression
+/// matched to a reported finding.
+pub fn scan_directory_with_checks_and_expiry(
+    root: &Path,
+    excludes: &[String],
+    includes: &[String],
+    checks: &[Box<dyn Check + Send + Sync>],
+    warn_expiring_days: Option<u64>,
+) -> Result<
+    (
+        Vec<FileScanResult>,
+        usize,
+        usize,
+        Vec<ScanError>,
+        Vec<ExpiredSuppression>,
+    ),
+    ScanError,
+> {
+    let current_day = current_utc_day()?;
     let root = canonicalize_root(root)?;
     let (paths, files_skipped) = collect_rust_paths(&root, excludes, includes)?;
     let files_scanned = paths.len();
@@ -679,7 +897,8 @@ pub fn scan_directory_with_checks(
     let per_file = paths
         .par_iter()
         .map(|path| {
-            let (findings, check_panics) = run_checks_for_file(path, &root, checks)?;
+            let (findings, check_panics, expired_suppressions) =
+                run_checks_for_file(path, &root, checks, current_day, warn_expiring_days)?;
             let file_label = file_label(path, &root);
             Ok((
                 FileScanResult {
@@ -687,38 +906,37 @@ pub fn scan_directory_with_checks(
                     findings,
                 },
                 check_panics,
+                expired_suppressions,
             ))
         })
         .collect::<Result<Vec<_>, ScanError>>()?;
 
-    let mut results: Vec<FileScanResult> = per_file.iter().map(|(r, _)| r.clone()).collect();
+    let mut results: Vec<FileScanResult> = per_file.iter().map(|(r, _, _)| r.clone()).collect();
     results.sort_by(|a, b| a.file_path.cmp(&b.file_path));
 
+    let mut expired_suppressions: Vec<ExpiredSuppression> = per_file
+        .iter()
+        .flat_map(|(_, _, expired)| expired.iter().cloned())
+        .collect();
+    expired_suppressions.sort_by(|a, b| {
+        a.file_path
+            .cmp(&b.file_path)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.check_name.cmp(&b.check_name))
+            .then_with(|| a.function_name.cmp(&b.function_name))
+    });
     let check_panics: Vec<ScanError> = per_file
         .into_iter()
-        .flat_map(|(_, panics)| panics)
+        .flat_map(|(_, panics, _)| panics)
         .collect();
 
-    Ok((results, files_scanned, files_skipped, check_panics))
-}
-
-/// Report-friendly path: lossy UTF-8 with `/` separators on every platform.
-fn path_to_report_string(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace(std::path::MAIN_SEPARATOR, "/")
-}
-
-/// Label a finding's file relative to the scan root (or by file name when the
-/// root is itself a file).
-fn file_label(path: &Path, root: &Path) -> String {
-    if root.is_file() {
-        path.file_name()
-            .map(Path::new)
-            .map(path_to_report_string)
-            .unwrap_or_default()
-    } else {
-        path_to_report_string(path.strip_prefix(root).unwrap_or(path))
-    }
+    Ok((
+        results,
+        files_scanned,
+        files_skipped,
+        check_panics,
+        expired_suppressions,
+    ))
 }
 
 /// Report-friendly path: lossy UTF-8 with `/` separators on every platform.
@@ -768,6 +986,7 @@ pub fn scan_files(
     excludes: &[String],
     includes: &[String],
 ) -> Result<(Vec<Finding>, usize, usize, Vec<ScanError>), ScanError> {
+    let current_day = current_utc_day()?;
     let root = canonicalize_root(root)?;
     let exclude_patterns = compile_globs(excludes)?;
     let include_patterns = compile_globs(includes)?;
@@ -794,17 +1013,20 @@ pub fn scan_files(
     let files_scanned = selected.len();
     let checks = default_checks();
 
-    let (collected, panics): (Vec<Vec<Finding>>, Vec<Vec<ScanError>>) = collect_scan_results(
+    let per_file = collect_scan_results(
         selected
             .par_iter()
-            .map(|path| run_checks_for_file(path, &root, &checks))
+            .map(|path| run_checks_for_file(path, &root, &checks, current_day, None))
             .collect(),
-    )?
-    .into_iter()
-    .unzip();
-
-    let mut findings: Vec<Finding> = collected.into_iter().flatten().collect();
-    let check_panics: Vec<ScanError> = panics.into_iter().flatten().collect();
+    )?;
+    let mut findings: Vec<Finding> = per_file
+        .iter()
+        .flat_map(|(findings, _, _)| findings.iter().cloned())
+        .collect();
+    let check_panics: Vec<ScanError> = per_file
+        .into_iter()
+        .flat_map(|(_, panics, _)| panics)
+        .collect();
 
     findings.sort_by(|a, b| {
         a.file_path
@@ -1571,7 +1793,11 @@ mod suppression_tests {
             "//\tsoroban-guard:\tallow(missing-require-auth)",
             "    // soroban-guard: allow(missing-require-auth)",
         ] {
-            assert_eq!(parse_allow_checks(line), expected, "line: {line:?}");
+            assert_eq!(
+                parse_allow_checks(line).map(|parsed| parsed.checks),
+                expected,
+                "line: {line:?}"
+            );
         }
     }
 
@@ -1587,6 +1813,126 @@ mod suppression_tests {
         ] {
             assert_eq!(parse_allow_checks(line), None, "line: {line:?}");
         }
+    }
+
+    #[test]
+    fn expiry_is_inclusive_on_the_until_date_and_reports_after_it() {
+        let src = "\
+#[contractimpl]
+impl C {
+        // soroban-guard: allow(large-loop) until=\"2027-06-30\"
+        pub fn run() {}
+}
+";
+        let file = syn::parse_file(src).unwrap();
+        let spans = build_fn_spans(&file);
+        let suppressions = parse_suppressions(
+            src,
+            &spans,
+            "src/lib.rs",
+            parse_date("2027-06-29").unwrap(),
+            None,
+        );
+        let finding = Finding {
+            check_name: "large-loop".into(),
+            severity: soroban_guard_checks::Severity::Medium,
+            file_path: "src/lib.rs".into(),
+            line: 4,
+            function_name: "run".into(),
+            description: "large loop".into(),
+            rule_url: None,
+            suggestion: None,
+        };
+        let expiry_day = parse_date("2027-06-30").unwrap();
+        assert!(matches!(
+            suppression_decision(&finding, &suppressions, &spans, expiry_day - 1),
+            SuppressionDecision::Hidden
+        ));
+        assert!(matches!(
+            suppression_decision(&finding, &suppressions, &spans, expiry_day),
+            SuppressionDecision::Hidden
+        ));
+        assert!(matches!(
+            suppression_decision(&finding, &suppressions, &spans, expiry_day + 1),
+            SuppressionDecision::Expired(note) if note == "expired suppression until=2027-06-30"
+        ));
+    }
+
+    #[test]
+    fn expired_suppression_note_includes_optional_reason() {
+        for (comment, expected) in [
+            (
+                "// soroban-guard: allow(large-loop) until=\"2027-06-30\"",
+                "expired suppression until=2027-06-30",
+            ),
+            (
+                "// soroban-guard: allow(large-loop) reason=\"bounded in v2\" until=\"2027-06-30\"",
+                "expired suppression until=2027-06-30 reason=\"bounded in v2\"",
+            ),
+        ] {
+            let src =
+                format!("#[contractimpl]\nimpl C {{\n    {comment}\n    pub fn run() {{}}\n}}\n");
+            let file = syn::parse_file(&src).unwrap();
+            let spans = build_fn_spans(&file);
+            let suppressions = parse_suppressions(
+                &src,
+                &spans,
+                "src/lib.rs",
+                parse_date("2027-07-01").unwrap(),
+                None,
+            );
+            let finding = Finding {
+                check_name: "large-loop".into(),
+                severity: soroban_guard_checks::Severity::Medium,
+                file_path: "src/lib.rs".into(),
+                line: 4,
+                function_name: "run".into(),
+                description: "large loop".into(),
+                rule_url: None,
+                suggestion: None,
+            };
+            assert!(matches!(
+                suppression_decision(
+                    &finding,
+                    &suppressions,
+                    &spans,
+                    parse_date("2027-07-01").unwrap()
+                ),
+                SuppressionDecision::Expired(note) if note == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn invalid_expiry_date_ignores_the_suppression() {
+        let src = "\
+#[contractimpl]
+impl C {
+        // soroban-guard: allow(large-loop) until=\"2027-02-29\"
+        pub fn run() {}
+}
+";
+        let file = syn::parse_file(src).unwrap();
+        let spans = build_fn_spans(&file);
+        let suppressions = parse_suppressions(src, &spans, "src/lib.rs", 0, None);
+        assert!(suppressions.rules.is_empty());
+        assert_eq!(parse_date("2027-02-29"), None);
+    }
+
+    #[test]
+    fn plain_suppression_remains_permanent() {
+        let src = "\
+#[contractimpl]
+impl C {
+        // soroban-guard: allow(large-loop)
+        pub fn run() {}
+}
+";
+        let file = syn::parse_file(src).unwrap();
+        let spans = build_fn_spans(&file);
+        let suppressions = parse_suppressions(src, &spans, "src/lib.rs", i64::MAX, None);
+        assert_eq!(suppressions.rules.len(), 1);
+        assert!(suppressions.rules[0].until.is_none());
     }
 
     #[test]
@@ -1607,12 +1953,20 @@ impl C {
     fn suppressions_for(src: &str) -> Suppressions {
         let file = syn::parse_file(src).expect("fixture should parse");
         let fn_spans = build_fn_spans(&file);
-        parse_suppressions(src, &fn_spans)
+        parse_suppressions(src, &fn_spans, "src/lib.rs", 0, None)
     }
 
     fn has_fn_suppression(s: &Suppressions, func: &str, check: &str) -> bool {
-        let key = (String::from("C"), func.to_string(), check.to_string());
-        s.function_checks.contains(&key)
+        s.rules.iter().any(|suppression| {
+            suppression.check == check
+                && matches!(
+                    &suppression.target,
+                    SuppressionTarget::Function {
+                        impl_type,
+                        function_name
+                    } if impl_type == "C" && function_name == func
+                )
+        })
     }
 
     #[test]
@@ -1673,10 +2027,13 @@ impl C {
 ";
         let s = suppressions_for(src);
         // line 5 is `let x = 1 + 2;`
-        assert!(s
-            .line_checks
-            .contains(&(5, "unchecked-arithmetic".to_string())));
-        assert!(s.function_checks.is_empty());
+        assert!(s.rules.iter().any(|suppression| {
+            suppression.check == "unchecked-arithmetic"
+                && matches!(suppression.target, SuppressionTarget::Line(5))
+        }));
+        assert!(s.rules.iter().all(|suppression| {
+            !matches!(suppression.target, SuppressionTarget::Function { .. })
+        }));
     }
 
     #[test]
@@ -1692,10 +2049,10 @@ impl C {
 }
 ";
         let s = suppressions_for(src);
-        assert!(s.function_checks.is_empty());
-        assert!(s
-            .line_checks
-            .contains(&(5, "hardcoded-address".to_string())));
+        assert!(s.rules.iter().any(|suppression| {
+            suppression.check == "hardcoded-address"
+                && matches!(suppression.target, SuppressionTarget::Line(5))
+        }));
     }
 
     #[test]
@@ -1711,10 +2068,10 @@ impl C {
 }
 ";
         let s = suppressions_for(src);
-        assert!(s.function_checks.is_empty());
-        assert!(s
-            .line_checks
-            .contains(&(5, "unchecked-arithmetic".to_string())));
+        assert!(s.rules.iter().any(|suppression| {
+            suppression.check == "unchecked-arithmetic"
+                && matches!(suppression.target, SuppressionTarget::Line(5))
+        }));
     }
 
     /// Regression test for #501: a function-scoped suppression above a method
@@ -1736,7 +2093,7 @@ impl C {
 ";
         let file = syn::parse_file(src).expect("fixture should parse");
         let fn_spans = build_fn_spans(&file);
-        let suppressions = parse_suppressions(src, &fn_spans);
+        let suppressions = parse_suppressions(src, &fn_spans, "src/lib.rs", 0, None);
 
         // Simulate an unchecked-divisor finding with an empty function_name,
         // as some checks emit.

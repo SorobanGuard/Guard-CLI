@@ -96,6 +96,18 @@ Use an inline suppression comment when a finding is intentional and should be ig
 let result = a + b;
 ```
 
+For a temporary exception, add an expiry date (inclusive, interpreted as UTC):
+
+```rust
+// soroban-guard: allow(large-loop) reason="bounded in v2" until="2027-06-30"
+```
+
+After that date, the finding is reported again with a note identifying the expired
+suppression. `--warn-expiring DAYS` warns about active suppressions expiring within
+the requested number of days. An invalid `until` date warns and does not suppress
+the finding. `SOURCE_DATE_EPOCH`, when set, determines the current UTC date for
+reproducible scans.
+
 Rules:
 
 - The comment attaches to the next line of real code. Blank lines, `//` / `///` / `//!`

@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
+pub use soroban_guard_analyzer::fingerprint::FindingFingerprint;
 
 /// A single finding produced by a check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,18 +25,6 @@ pub struct Finding {
     pub file: String,
     pub function: String,
     pub description: String,
-}
-
-/// Stable identity of a finding, used to match against a baseline.
-///
-/// Only stable fields are hashed; `description` is intentionally omitted.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct FindingFingerprint {
-    pub check: String,
-    pub file: String,
-    pub function: String,
-    /// Disambiguates identical findings within the same function.
-    pub occurrence: usize,
 }
 
 /// A baseline is a multiset of fingerprints: fingerprint -> number of times it
@@ -67,22 +56,11 @@ impl Baseline {
 /// Compute fingerprints for a list of findings, assigning an occurrence index
 /// to identical (check, file, function) tuples in order of appearance.
 pub fn fingerprint_findings(findings: &[Finding]) -> Vec<FindingFingerprint> {
-    let mut seen: HashMap<(String, String, String), usize> = HashMap::new();
-    findings
-        .iter()
-        .map(|f| {
-            let key = (f.check.clone(), f.file.clone(), f.function.clone());
-            let occurrence = seen.entry(key).or_insert(0);
-            let fingerprint = FindingFingerprint {
-                check: f.check.clone(),
-                file: f.file.clone(),
-                function: f.function.clone(),
-                occurrence: *occurrence,
-            };
-            *occurrence += 1;
-            fingerprint
-        })
-        .collect()
+    soroban_guard_analyzer::fingerprint::assign_fingerprints(
+        findings
+            .iter()
+            .map(|f| (f.check.as_str(), f.file.as_str(), f.function.as_str())),
+    )
 }
 
 /// Result of filtering findings against a baseline.
@@ -120,6 +98,33 @@ pub fn filter_findings(findings: &[Finding], baseline: &Baseline) -> FilterResul
         new_findings,
         hidden_count,
     }
+}
+
+#[cfg(test)]
+fn rfc3339_now() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = (seconds / 86_400) as i64;
+    let seconds_in_day = seconds % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    year += i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        seconds_in_day / 3_600,
+        (seconds_in_day / 60) % 60,
+        seconds_in_day % 60
+    )
 }
 
 #[cfg(test)]
@@ -196,6 +201,34 @@ mod tests {
         let a = vec![finding("check-a", "a.rs", "foo", "old wording")];
         let b = vec![finding("check-a", "a.rs", "foo", "new wording")];
         assert_eq!(fingerprint_findings(&a), fingerprint_findings(&b));
+    }
+
+    #[test]
+    fn hash_is_versioned_stable_and_ignores_line_and_description() {
+        let a = finding("check-a", "src\\lib.rs", "foo", "old wording");
+        let b = finding("check-a", "src/lib.rs", "foo", "new wording");
+        let first = fingerprint_findings(&[a]);
+        let second = fingerprint_findings(&[b]);
+        let hash = soroban_guard_analyzer::fingerprint::stable_fingerprint(&first[0]);
+        assert_eq!(
+            hash,
+            soroban_guard_analyzer::fingerprint::stable_fingerprint(&second[0])
+        );
+        assert_eq!(hash.len(), 16);
+        assert_eq!(hash, "2eeee0c27814fefd");
+    }
+
+    #[test]
+    fn duplicate_findings_get_distinct_hashes() {
+        let findings = vec![
+            finding("check-a", "src/lib.rs", "foo", "same"),
+            finding("check-a", "src/lib.rs", "foo", "same"),
+        ];
+        let fingerprints = fingerprint_findings(&findings);
+        assert_ne!(
+            soroban_guard_analyzer::fingerprint::stable_fingerprint(&fingerprints[0]),
+            soroban_guard_analyzer::fingerprint::stable_fingerprint(&fingerprints[1])
+        );
     }
 
     #[test]

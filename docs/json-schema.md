@@ -103,6 +103,7 @@ that severity.
 
 ```jsonc
 {
+  "fingerprint":   "efb63b5257dc1410",
   "check_name":    "missing-require-auth",
   "severity":      "high",
   "file_path":     "src/lib.rs",
@@ -118,6 +119,7 @@ that severity.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
+| `fingerprint` | string | yes | Stable 16-character lowercase hexadecimal finding identity. Uses a versioned hash of the check name, normalized file path, function name, and occurrence index; excludes line and description. |
 | `check_name` | string | yes | Stable kebab-case identifier for the rule that produced this finding. Values match the names listed in `soroban-guard list-checks` and the anchors in `docs/checks.md`. |
 | `severity` | string | yes | One of `"high"`, `"medium"`, or `"low"` (always lowercase). |
 | `file_path` | string | yes | Path to the source file, relative to the directory passed to `scan`. See [file_path notes](#file_path-notes) below. |
@@ -126,6 +128,8 @@ that severity.
 | `description` | string | yes | Human-readable explanation of the finding. The text is not stable across releases; do not parse it programmatically — use `check_name` for logic branching. |
 | `rule_url` | string | no | URL to the relevant section of `docs/checks.md`. Omitted from the object entirely when not set (the key does not appear as `null`). |
 | `suggestion` | string | no | One-liner fix hint. Omitted entirely when not set. |
+| `suppression_expired` | boolean | no | Present as `true` when an `allow(...) until="YYYY-MM-DD"` suppression has expired and the finding is reported again. |
+| `suppression_note` | string | no | Present with an expired suppression; identifies the expiry date and includes its reason when provided. |
 
 ### Optional field behaviour
 
@@ -133,17 +137,19 @@ that severity.
 in the Rust source, so they are **absent from the JSON object** when not populated
 rather than serialized as `null`. Parsers should treat a missing key and a `null`
 value identically (i.e. use an optional/nullable field type, not a required one).
+The expiry fields are also omitted unless the corresponding finding has an expired
+suppression.
 
 ```jsonc
 // Both of the following are valid Finding objects:
 
 // With optional fields present:
-{ "check_name": "unchecked-arithmetic", "severity": "high", "file_path": "src/token.rs",
+{ "fingerprint": "28dc9e310a480be8", "check_name": "unchecked-arithmetic", "severity": "high", "file_path": "src/token.rs",
   "line": 34, "function_name": "mint", "description": "...",
   "rule_url": "https://...", "suggestion": "Use checked_add()" }
 
 // Without optional fields:
-{ "check_name": "unchecked-arithmetic", "severity": "high", "file_path": "src/token.rs",
+{ "fingerprint": "28dc9e310a480be8", "check_name": "unchecked-arithmetic", "severity": "high", "file_path": "src/token.rs",
   "line": 34, "function_name": "mint", "description": "..." }
 ```
 
@@ -152,9 +158,7 @@ value identically (i.e. use an optional/nullable field type, not a required one)
 - The path is **always relative** to the directory passed to `scan`. If you ran
   `soroban-guard scan ./contracts/token`, a finding in
   `./contracts/token/src/lib.rs` will have `file_path: "src/lib.rs"`.
-- Directory separators follow the platform convention of the machine running the
-  scan (`/` on Linux/macOS, `\` on Windows). Normalize before comparing paths
-  across platforms.
+- Directory separators are `/` on every platform, including Windows.
 - The path does not start with `./` or `/`.
 
 ### `severity` values
@@ -181,6 +185,7 @@ value identically (i.e. use an optional/nullable field type, not a required one)
   },
   "findings": [
     {
+      "fingerprint": "efb63b5257dc1410",
       "check_name": "missing-require-auth",
       "severity": "high",
       "file_path": "src/lib.rs",
@@ -191,6 +196,7 @@ value identically (i.e. use an optional/nullable field type, not a required one)
       "suggestion": "Add env.require_auth(); at the top of the function body."
     },
     {
+      "fingerprint": "28dc9e310a480be8",
       "check_name": "unchecked-arithmetic",
       "severity": "medium",
       "file_path": "src/token.rs",
@@ -213,9 +219,20 @@ value identically (i.e. use an optional/nullable field type, not a required one)
 | `severity` string values (`"high"` / `"medium"` / `"low"`) | `rule_url` domain/path if docs are reorganized |
 | `line` being 1-based | Additional optional fields may be added in future releases |
 | `check_name` values for shipped checks | Order of findings within the array |
+| `fingerprint` values when the check, normalized file path, function and duplicate occurrence are unchanged | Fingerprint values if those identity fields change |
 | Envelope shape (`summary` + `findings`) | |
 
 Parsers should treat unknown JSON keys as ignored (forward compatibility).
+
+### Fingerprint stability
+
+The fingerprint is generated using a version-tagged, stable FNV-1a 64-bit hash.
+The version tag is `soroban-guard:fingerprint:v1`; fields are length-prefixed
+before hashing to avoid ambiguous concatenations. The per-identity occurrence
+index distinguishes repeated findings in the same function. Blank lines above
+a finding and description wording changes therefore do not change its value.
+The same fingerprint appears in SARIF `partialFingerprints` and is used by
+baseline matching.
 
 ---
 
