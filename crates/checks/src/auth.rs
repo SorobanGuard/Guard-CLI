@@ -37,6 +37,7 @@ impl Check for MissingRequireAuthCheck {
             let env_name = env_param.as_deref().unwrap_or("env");
             out.push(Finding {
                 check_name: CHECK_NAME.to_string(),
+                related: Vec::new(),
                 severity: Severity::High,
                 file_path: String::new(),
                 line,

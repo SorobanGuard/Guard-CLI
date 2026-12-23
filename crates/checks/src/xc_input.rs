@@ -112,6 +112,7 @@ impl<'ast> Visit<'ast> for XcInputVisitor<'ast> {
                 if via_binding || expr_is_invoke_ref(arg) {
                     self.out.push(Finding {
                         check_name: CHECK_NAME.to_string(),
+                        related: Vec::new(),
                         severity: Severity::High,
                         file_path: String::new(),
                         line: m.span().start().line,

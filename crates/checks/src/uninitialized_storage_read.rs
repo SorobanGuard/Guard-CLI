@@ -238,6 +238,7 @@ impl Visit<'_> for StorageReadVisitor<'_> {
                 if !block_has_storage_has_guard(self.block, &key_text, read_line) {
                     self.out.push(Finding {
                         check_name: CHECK_NAME.to_string(),
+                        related: Vec::new(),
                         severity: Severity::High,
                         file_path: String::new(),
                         line: read_line,

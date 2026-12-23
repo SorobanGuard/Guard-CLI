@@ -84,6 +84,7 @@ impl Check for UnprotectedAdminCheck {
             let line = method.sig.fn_token.span().start().line;
             out.push(Finding {
                 check_name: CHECK_NAME.to_string(),
+                related: Vec::new(),
                 severity: Severity::High,
                 file_path: String::new(),
                 line,

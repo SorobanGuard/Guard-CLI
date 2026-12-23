@@ -1407,6 +1407,7 @@ mod tests {
         fn run(&self, _file: &syn::File, _src: &str) -> Vec<Finding> {
             vec![Finding {
                 check_name: "ok-check".into(),
+                related: Vec::new(),
                 severity: soroban_guard_checks::Severity::Low,
                 file_path: String::new(),
                 line: 1,
@@ -1707,6 +1708,7 @@ impl C {
         // as some checks emit.
         let finding = Finding {
             check_name: "unchecked-divisor".to_string(),
+            related: Vec::new(),
             severity: soroban_guard_checks::Severity::High,
             file_path: String::new(),
             line: 8,
@@ -1792,6 +1794,7 @@ mod dedup_tests {
         fn run(&self, _file: &syn::File, _src: &str) -> Vec<Finding> {
             let f = Finding {
                 check_name: "dup-check".into(),
+                related: Vec::new(),
                 severity: Severity::Low,
                 file_path: String::new(),
                 line: 1,
@@ -1837,6 +1840,7 @@ mod dedup_tests {
             vec![
                 Finding {
                     check_name: "reversed-check".into(),
+                    related: Vec::new(),
                     severity: Severity::Low,
                     file_path: String::new(),
                     line: 20,
@@ -1847,6 +1851,7 @@ mod dedup_tests {
                 },
                 Finding {
                     check_name: "reversed-check".into(),
+                    related: Vec::new(),
                     severity: Severity::Low,
                     file_path: String::new(),
                     line: 5,
@@ -1911,6 +1916,7 @@ mod dedup_tests {
         fn run(&self, _file: &syn::File, _src: &str) -> Vec<Finding> {
             let base = Finding {
                 check_name: "distinct-same-line".into(),
+                related: Vec::new(),
                 severity: Severity::Medium,
                 file_path: String::new(),
                 line: 3,

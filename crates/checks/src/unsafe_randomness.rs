@@ -49,6 +49,7 @@ impl<'ast> Visit<'ast> for RandomnessVisitor {
         {
             self.findings.push(Finding {
                 check_name: CHECK_NAME.to_string(),
+                related: Vec::new(),
                 severity: Severity::High,
                 file_path: String::new(),
                 line: node.span().start().line,

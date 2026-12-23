@@ -1,7 +1,7 @@
 //! Reentrancy-risk: `invoke_contract` after a storage write without a re-read.
 
 use crate::util::{contractimpl_functions_excluding_test, receiver_chain_contains_storage};
-use crate::{Check, Finding, Severity};
+use crate::{Check, Finding, RelatedLocation, Severity};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{ExprMethodCall, File};
@@ -24,7 +24,7 @@ impl Check for ReentrancyRiskCheck {
             let fn_name = method.sig.ident.to_string();
             let mut v = ReentrancyVisitor::default();
             v.visit_block(&method.block);
-            if let Some(line) = v.invoke_after_write_line {
+            if let Some((line, write_line)) = v.hit {
                 out.push(Finding {
                     check_name: CHECK_NAME.to_string(),
                     severity: Severity::High,
@@ -47,6 +47,7 @@ impl Check for ReentrancyRiskCheck {
                          pattern), or re-read and re-validate state immediately after \
                          the external call returns."
                     )),
+                    related: vec![RelatedLocation::new(write_line, "storage written here")],
                 });
             }
         }
@@ -83,22 +84,28 @@ fn is_invoke_contract(m: &ExprMethodCall) -> bool {
 struct ReentrancyVisitor {
     wrote: bool,
     re_read_after_write: bool,
-    invoke_after_write_line: Option<usize>,
+    /// Line of the most recent storage write on this path.
+    write_line: Option<usize>,
+    /// First `(invoke line, write line)` pair seen on one execution path.
+    hit: Option<(usize, usize)>,
 }
 
 impl<'ast> Visit<'ast> for ReentrancyVisitor {
     fn visit_expr_method_call(&mut self, i: &'ast ExprMethodCall) {
         if is_storage_write(i) {
             self.wrote = true;
+            self.write_line = Some(i.span().start().line);
             self.re_read_after_write = false;
         } else if self.wrote && is_storage_read(i) {
             self.re_read_after_write = true;
         } else if self.wrote
             && !self.re_read_after_write
             && is_invoke_contract(i)
-            && self.invoke_after_write_line.is_none()
+            && self.hit.is_none()
         {
-            self.invoke_after_write_line = Some(i.span().start().line);
+            if let Some(write_line) = self.write_line {
+                self.hit = Some((i.span().start().line, write_line));
+            }
         }
         visit::visit_expr_method_call(self, i);
     }
@@ -118,7 +125,8 @@ impl<'ast> Visit<'ast> for ReentrancyVisitor {
         let mut then_visitor = ReentrancyVisitor {
             wrote: wrote_before,
             re_read_after_write: re_read_before,
-            invoke_after_write_line: self.invoke_after_write_line,
+            write_line: self.write_line,
+            hit: self.hit,
         };
         then_visitor.visit_block(&expr_if.then_branch);
 
@@ -127,20 +135,23 @@ impl<'ast> Visit<'ast> for ReentrancyVisitor {
         let mut else_visitor = ReentrancyVisitor {
             wrote: wrote_before,
             re_read_after_write: re_read_before,
-            invoke_after_write_line: self.invoke_after_write_line,
+            write_line: self.write_line,
+            hit: self.hit,
         };
         if let Some((_, else_expr)) = &expr_if.else_branch {
             else_visitor.visit_expr(else_expr);
         }
 
         // Propagate any new findings from either branch back to self.
-        if self.invoke_after_write_line.is_none() {
-            if then_visitor.invoke_after_write_line.is_some() {
-                self.invoke_after_write_line = then_visitor.invoke_after_write_line;
-            } else if else_visitor.invoke_after_write_line.is_some() {
-                self.invoke_after_write_line = else_visitor.invoke_after_write_line;
+        if self.hit.is_none() {
+            if then_visitor.hit.is_some() {
+                self.hit = then_visitor.hit;
+            } else if else_visitor.hit.is_some() {
+                self.hit = else_visitor.hit;
             }
         }
+        // The write that gates a later invoke can come from either branch.
+        self.write_line = then_visitor.write_line.or(else_visitor.write_line);
 
         // After the if expression, state is the union of both branches (conservative).
         self.wrote = then_visitor.wrote || else_visitor.wrote;
@@ -293,6 +304,33 @@ impl C {
             hits.is_empty(),
             "write in if-branch and invoke in else-branch are disjoint paths — no reentrancy risk; got: {hits:#?}"
         );
+    }
+
+    /// Issue #1260: the finding must name both halves of the hazard — the primary
+    /// line is the external call, the related line is the storage write before it.
+    #[test]
+    fn reports_the_write_and_the_call_as_two_locations() {
+        let hits = run(r#"
+use soroban_sdk::{contractimpl, Env, Address};
+
+pub struct C;
+
+#[contractimpl]
+impl C {
+    pub fn transfer(env: Env, to: Address, amount: i128) {
+        env.storage().persistent().set(&to, &amount);
+        env.invoke_contract::<()>(&to, &soroban_sdk::symbol_short!("cb"), soroban_sdk::vec![&env]);
+    }
+}
+"#);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line, 10, "primary line is the invoke_contract call");
+        assert_eq!(hits[0].related.len(), 1, "{hits:#?}");
+        assert_eq!(
+            hits[0].related[0].line, 9,
+            "related line is the storage write"
+        );
+        assert_eq!(hits[0].related[0].message, "storage written here");
     }
 
     /// Confirm that a write followed by an invoke *within the same branch* is still

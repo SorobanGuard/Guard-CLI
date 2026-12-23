@@ -110,7 +110,10 @@ that severity.
   "function_name": "set_balance",
   "description":   "Public function writes to storage without calling env.require_auth().",
   "rule_url":      "https://github.com/SorobanGuard/Guard-CLI/blob/main/docs/checks.md#missing-require-auth-high",
-  "suggestion":    "Add env.require_auth(); at the top of the function body."
+  "suggestion":    "Add env.require_auth(); at the top of the function body.",
+  "related": [
+    { "line": 9, "message": "storage written here" }
+  ]
 }
 ```
 
@@ -126,13 +129,41 @@ that severity.
 | `description` | string | yes | Human-readable explanation of the finding. The text is not stable across releases; do not parse it programmatically — use `check_name` for logic branching. |
 | `rule_url` | string | no | URL to the relevant section of `docs/checks.md`. Omitted from the object entirely when not set (the key does not appear as `null`). |
 | `suggestion` | string | no | One-liner fix hint. Omitted entirely when not set. |
+| `related` | `RelatedLocation[]` | no | Other source locations that explain this finding, such as the storage write that precedes a reentrant call. Omitted entirely when empty. Never affects de-duplication or suppression — those stay tied to the primary `line`. |
+
+### `RelatedLocation` object
+
+Some checks report a relationship between two places: the storage write and the
+later external call (`reentrancy-risk`), both uses of a colliding key
+(`symbol-key-collision`), the write and the late `require_auth()`
+(`auth-after-storage-write`), or the read, the push and the write-back
+(`unbounded-vec-growth`). The primary `line` of the finding stays the place to
+fix; each `related` entry adds another place a reader should look at.
+
+```jsonc
+"related": [
+  { "line": 41, "message": "storage written here" },
+  { "line": 57, "message": "require_auth() called here" }
+]
+```
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `line` | integer | yes | 1-based source line of the related place, in the same `file_path` as the finding. |
+| `message` | string | yes | Short note shown next to the line in the terminal output. Not stable across releases — do not parse it. |
+
+In terminal output each entry prints as `note: <message> (line <line>)`, and in
+SARIF output each entry becomes an entry in `relatedLocations` with an `id` of
+`1`, `2`, … in array order.
 
 ### Optional field behaviour
 
 `rule_url` and `suggestion` use `#[serde(skip_serializing_if = "Option::is_none")]`
-in the Rust source, so they are **absent from the JSON object** when not populated
-rather than serialized as `null`. Parsers should treat a missing key and a `null`
-value identically (i.e. use an optional/nullable field type, not a required one).
+in the Rust source, and `related` uses
+`#[serde(skip_serializing_if = "Vec::is_empty")]`, so each is **absent from the
+JSON object** when not populated rather than serialized as `null` or `[]`.
+Parsers should treat a missing key and a `null` value identically (i.e. use an
+optional/nullable field type, not a required one).
 
 ```jsonc
 // Both of the following are valid Finding objects:
@@ -146,6 +177,9 @@ value identically (i.e. use an optional/nullable field type, not a required one)
 { "check_name": "unchecked-arithmetic", "severity": "high", "file_path": "src/token.rs",
   "line": 34, "function_name": "mint", "description": "..." }
 ```
+
+A Finding that has `rule_url` and `suggestion` but no related places still omits
+`related`; `related` is present only when at least one entry was filled in.
 
 ### `file_path` notes
 

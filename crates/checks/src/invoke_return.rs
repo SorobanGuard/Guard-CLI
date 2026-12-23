@@ -38,6 +38,7 @@ impl InvokeReturnScan {
     fn push_finding(&mut self, m: &ExprMethodCall) {
         self.findings.push(Finding {
             check_name: CHECK_NAME.to_string(),
+            related: Vec::new(),
             severity: Severity::Medium,
             file_path: String::new(),
             line: m.method.span().start().line,

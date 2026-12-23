@@ -7,9 +7,10 @@
 //! unrelated values (a config read, a scratch vector, a balance write) do not fire.
 
 use crate::util::{contractimpl_functions_excluding_test, receiver_chain_contains_storage};
-use crate::{Check, Finding, Severity};
+use crate::{Check, Finding, RelatedLocation, Severity};
 use std::collections::{HashMap, HashSet};
 use syn::punctuated::Punctuated;
+use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{Expr, ExprIf, ExprMatch, ExprMethodCall, ExprWhile, File, Macro, Pat, Stmt, Token};
 
@@ -48,6 +49,18 @@ impl Check for UnboundedVecGrowthCheck {
                     .get(binding)
                     .copied()
                     .unwrap_or_else(|| method.sig.ident.span().start().line);
+                // The primary line is the push; the read and the write-back are
+                // shown as related locations so all three steps are visible.
+                let mut related = Vec::new();
+                if let Some(read_line) = scan.read_line.get(binding) {
+                    related.push(RelatedLocation::new(
+                        *read_line,
+                        "Vec read from storage here",
+                    ));
+                }
+                if let Some(write_line) = scan.write_line.get(binding) {
+                    related.push(RelatedLocation::new(*write_line, "Vec written back here"));
+                }
                 out.push(Finding {
                     check_name: CHECK_NAME.to_string(),
                     severity: Severity::Medium,
@@ -68,6 +81,7 @@ impl Check for UnboundedVecGrowthCheck {
                          `require!(vec.len() < MAX_SIZE, \"capacity exceeded\");`."
                             .to_string(),
                     ),
+                    related,
                 });
             }
         }
@@ -88,6 +102,10 @@ struct BodyScan {
     len_checked: HashSet<String>,
     /// First line at which each binding is grown, for finding placement.
     grow_line: HashMap<String, usize>,
+    /// Line of the storage read that produced each binding.
+    read_line: HashMap<String, usize>,
+    /// Line of the storage write that stores each binding back.
+    write_line: HashMap<String, usize>,
     /// Nesting depth of guard conditions currently being visited.
     guard_depth: usize,
 }
@@ -99,8 +117,9 @@ impl<'ast> Visit<'ast> for BodyScan {
         // clears the taint (the variable has been replaced).
         if let Stmt::Local(local) = stmt {
             if let (Some(name), Some(init)) = (binding_ident(&local.pat), &local.init) {
-                if expr_reads_storage_get(&init.expr) {
-                    self.get_bindings.insert(name);
+                if let Some(read_line) = storage_get_line(&init.expr) {
+                    self.get_bindings.insert(name.clone());
+                    self.read_line.entry(name).or_insert(read_line);
                 } else {
                     self.get_bindings.remove(&name);
                 }
@@ -126,7 +145,10 @@ impl<'ast> Visit<'ast> for BodyScan {
         } else if method == "set" && receiver_chain_contains_storage(&i.receiver) {
             for arg in &i.args {
                 if let Some(name) = ident_of(arg).filter(|n| self.get_bindings.contains(n)) {
-                    self.written_back.insert(name);
+                    self.written_back.insert(name.clone());
+                    self.write_line
+                        .entry(name)
+                        .or_insert_with(|| i.span().start().line);
                 }
             }
         }
@@ -198,23 +220,26 @@ fn ident_of(e: &Expr) -> Option<String> {
     }
 }
 
-/// Does `expr` contain a `.get()` call whose receiver chain reaches `.storage()`?
-/// Covers wrappers such as `...get(&k).unwrap_or(default)`.
-fn expr_reads_storage_get(expr: &Expr) -> bool {
+/// Line of the first `.get()` call in `expr` whose receiver chain reaches
+/// `.storage()`. Covers wrappers such as `...get(&k).unwrap_or(default)`.
+fn storage_get_line(expr: &Expr) -> Option<usize> {
     struct Finder {
-        found: bool,
+        line: Option<usize>,
     }
     impl<'ast> Visit<'ast> for Finder {
         fn visit_expr_method_call(&mut self, i: &'ast ExprMethodCall) {
-            if i.method == "get" && receiver_chain_contains_storage(&i.receiver) {
-                self.found = true;
+            if self.line.is_none()
+                && i.method == "get"
+                && receiver_chain_contains_storage(&i.receiver)
+            {
+                self.line = Some(i.span().start().line);
             }
             visit::visit_expr_method_call(self, i);
         }
     }
-    let mut f = Finder { found: false };
+    let mut f = Finder { line: None };
     f.visit_expr(expr);
-    f.found
+    f.line
 }
 
 #[cfg(test)]
@@ -339,6 +364,31 @@ impl C {
 }
 "#);
         assert!(hits.is_empty(), "unrelated ops must not fire: {hits:#?}");
+    }
+
+    /// Issue #1260: the push is the primary line; the storage read and the
+    /// write-back are attached as related locations.
+    #[test]
+    fn reports_read_push_and_write_locations() {
+        let hits = run(r#"
+use soroban_sdk::{contractimpl, Env, Vec};
+pub struct C;
+#[contractimpl]
+impl C {
+    pub fn append_entry(env: Env, value: u32) {
+        let mut items: Vec<u32> = env.storage().persistent().get(&0).unwrap_or(soroban_sdk::vec![&env]);
+        items.push_back(value);
+        env.storage().persistent().set(&0, &items);
+    }
+}
+"#);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line, 8, "primary line is the push");
+        assert_eq!(hits[0].related.len(), 2, "{hits:#?}");
+        assert_eq!(hits[0].related[0].line, 7);
+        assert_eq!(hits[0].related[0].message, "Vec read from storage here");
+        assert_eq!(hits[0].related[1].line, 9);
+        assert_eq!(hits[0].related[1].message, "Vec written back here");
     }
 
     #[test]
