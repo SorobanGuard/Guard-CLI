@@ -11,6 +11,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Inline `// soroban-guard: allow(check-name)` suppression annotations.
 - `examples/all-findings` demo contract that intentionally triggers every default check.
 - crates.io publishing metadata and release process documentation.
+- `--max-high`, `--max-medium` and `--max-low` (and `[scan.limits]` in
+  `soroban-guard.toml`) set per-severity finding-count limits, so a scan can
+  allow a known number of findings while still failing when the count grows. A
+  failing run prints the reason, e.g. `failed: 12 medium findings (limit 10)`,
+  and a count well under its limit suggests a tighter one.
 - Documentation for the `forbidden-std-imports` check.
 
 ### Changed

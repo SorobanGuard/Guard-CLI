@@ -15,8 +15,10 @@ project-wide defaults so contributors and CI don't have to repeat CLI flags.
   anywhere in the file, see below — the scan exits with code `2` and an error
   message pointing at the file and the offending key.
 - CLI flags always take precedence over the config file. `--fail-on` overrides
-  `[scan] min_severity`; `--disable-check` is merged with `[checks] disabled`;
-  a positional scan path overrides `[scan] path`.
+  `[scan] min_severity`; `--max-high` / `--max-medium` / `--max-low` override the
+  matching `[scan.limits]` value (leaving the other severities as configured);
+  `--disable-check` is merged with `[checks] disabled`; a positional scan path
+  overrides `[scan] path`.
 
 ## Schema
 
@@ -36,6 +38,14 @@ path = "contracts/token"
 # Equivalent to the `--fail-on` flag; the flag wins if both are set.
 # Does not filter findings out of the printed output.
 min_severity = "medium"
+
+[scan.limits]
+# Allow a fixed number of findings per severity. A count above the limit fails
+# the scan (exit 1); a count equal to the limit passes. A severity without a
+# limit follows `--fail-on` / `min_severity`.
+# The matching --max-high/--max-medium/--max-low flags win over these values.
+high = 0
+medium = 10
 
 [checks]
 # Check names to skip entirely, by their `list-checks` name.
@@ -57,6 +67,9 @@ extra = ["drain", "sweep", "rescue_funds"]
 |-----|------|---------|--------|
 | `[scan] path` | string | unset | Scan path used when `scan` is given no positional path. The config is looked up from the current directory (same upward search as above), and a relative value is resolved against the current directory, not the config file's location. If neither a path argument nor this key is set, the scan exits `2`. |
 | `[scan] min_severity` | `"high"` \| `"medium"` \| `"low"` | unset | Same as `--fail-on`: exit `1` when a finding at or above this severity is present. |
+| `[scan.limits] high` | integer | unset | Maximum number of High findings allowed. A count above it fails the scan; a count equal to it passes. |
+| `[scan.limits] medium` | integer | unset | Maximum number of Medium findings allowed, same rules as `high`. |
+| `[scan.limits] low` | integer | unset | Maximum number of Low findings allowed, same rules as `high`. |
 | `[checks] disabled` | list of strings | `[]` | Check names to skip, merged with any `--disable-check` flags. Unknown names cause the scan to exit `2`. |
 | `[checks.sensitive_names] extra` | list of strings | `[]` | Additional function-name patterns treated as privileged/admin-like, appended to the built-in list used **only** by `unprotected-admin`. Other checks (`missing-zero-address-check`, `unprotected-upgrade`, `unprotected-token-mint`, `unprotected-contract-deployment`) maintain their own separate hardcoded lists and are not affected by this option. |
 
@@ -77,6 +90,19 @@ disabled = ["unsafe-randomness"]
 [checks.sensitive_names]
 extra = ["drain"]
 ```
+
+A team that is working down a backlog can allow a fixed number of findings while
+blocking new ones. Here no High finding is allowed, and up to 10 Medium findings
+are tolerated until they are fixed:
+
+```toml
+# soroban-guard.toml
+[scan.limits]
+high = 0
+medium = 10
+```
+
+A severity that has no limit keeps following `min_severity` / `--fail-on`.
 
 ```bash
 soroban-guard scan .

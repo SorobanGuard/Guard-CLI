@@ -164,9 +164,46 @@ cargo run -p soroban-guard-cli -- init
 
 | Code | Meaning |
 |------|---------|
-| `0` | No High severity findings — safe to proceed |
-| `1` | At least one High finding — **do not deploy** |
+| `0` | The exit gate passed — safe to proceed |
+| `1` | The exit gate failed (see below) — **do not deploy** |
 | `2` | Scan error (I/O or parse failure) |
+
+The exit gate has two parts.
+
+1. **Severity threshold.** `--fail-on high|medium|low` (default `high`) fails the
+   run when at least one finding is at or above that severity.
+2. **Per-severity limits.** `--max-high N`, `--max-medium N` and `--max-low N`
+   allow a fixed number of findings per severity. A count **above** the limit
+   fails; a count **equal** to the limit passes.
+
+A severity that has a limit uses only that limit. A severity without one keeps
+following `--fail-on`. When the run fails, the reason is printed to stderr —
+even with `--quiet`, so CI logs say why:
+
+```text
+failed: 12 medium findings (limit 10)
+```
+
+Limits make gradual adoption possible. A team with 12 known Medium findings can
+ratchet down over time instead of fixing them all before enabling the gate:
+
+```bash
+# Allow up to 10 Medium findings now, and no High findings at all
+cargo run -p soroban-guard-cli -- scan ./my-contract --max-high 0 --max-medium 10
+```
+
+When a count is well under its limit (half or less), the run prints a hint with a
+tighter value, so limits shrink as the contract improves. Limits can also live in
+`soroban-guard.toml`, and a CLI flag overrides the config value for the same
+severity:
+
+```toml
+[scan.limits]
+high = 0
+medium = 10
+```
+
+Limits count every finding, whatever `--max-findings` prints.
 
 ### Configuration file
 
