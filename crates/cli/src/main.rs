@@ -4,7 +4,10 @@ use clap::{ArgGroup, CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, Shell};
 use colored::Colorize;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
-use soroban_guard_analyzer::{is_ignored_path, scan_directory_with_checks, ScanError};
+use soroban_guard_analyzer::{
+    fingerprint::{assign_fingerprints, stable_fingerprint},
+    is_ignored_path, scan_directory_with_checks_and_expiry, ExpiredSuppression, ScanError,
+};
 use soroban_guard_checks::{default_checks, default_checks_with_config, Finding, Severity};
 use std::collections::HashSet;
 use std::fs;
@@ -76,6 +79,9 @@ enum Commands {
         /// Cap the number of findings printed to stdout (0 = unlimited, default: 0)
         #[arg(long, value_name = "N", default_value_t = 0)]
         max_findings: usize,
+        /// Warn about suppressions expiring within this many days
+        #[arg(long, value_name = "DAYS")]
+        warn_expiring: Option<u64>,
     },
     /// List the checks that are enabled by default
     ListChecks {
@@ -119,6 +125,7 @@ struct ScanOptions {
     exclude: Vec<String>,
     includes: Vec<String>,
     max_findings: usize,
+    warn_expiring: Option<u64>,
 }
 
 /// Whether scan results should be printed. `--quiet` suppresses output only while the
@@ -135,8 +142,14 @@ fn run_scan(
     opts: &ScanOptions,
     active_checks: &[Box<dyn soroban_guard_checks::Check + Send + Sync>],
 ) -> i32 {
-    match scan_directory_with_checks(&opts.path, &opts.exclude, &opts.includes, active_checks) {
-        Ok((results, files_scanned, files_skipped, _check_panics)) => {
+    match scan_directory_with_checks_and_expiry(
+        &opts.path,
+        &opts.exclude,
+        &opts.includes,
+        active_checks,
+        opts.warn_expiring,
+    ) {
+        Ok((results, files_scanned, files_skipped, _check_panics, expired_suppressions)) => {
             let findings: Vec<Finding> = results.into_iter().flat_map(|r| r.findings).collect();
             let should_fail = findings.iter().any(|f| f.severity <= opts.fail_threshold);
 
@@ -145,13 +158,22 @@ fn run_scan(
             // All three formats use println! (trailing newline) as the convention.
             let structured_payload: Option<Result<String, String>> = if opts.json {
                 Some(
-                    json_payload(&findings, files_scanned, files_skipped)
-                        .map_err(|e| e.to_string()),
+                    json_payload_with_expired(
+                        &findings,
+                        files_scanned,
+                        files_skipped,
+                        &expired_suppressions,
+                    )
+                    .map_err(|e| e.to_string()),
                 )
             } else if opts.sarif {
                 Some(
-                    serde_json::to_string_pretty(&build_sarif(&findings, files_skipped))
-                        .map_err(|e| e.to_string()),
+                    serde_json::to_string_pretty(&build_sarif_with_expired(
+                        &findings,
+                        files_skipped,
+                        &expired_suppressions,
+                    ))
+                    .map_err(|e| e.to_string()),
                 )
             } else if opts.markdown {
                 Some(Ok(render_markdown(&findings)))
@@ -188,6 +210,7 @@ fn run_scan(
                     files_scanned,
                     opts.path.display().to_string(),
                     truncated,
+                    &expired_suppressions,
                 );
             }
 
@@ -313,6 +336,7 @@ fn main() {
             watch,
             no_clear,
             max_findings,
+            warn_expiring,
         } => {
             if no_color || std::env::var_os("NO_COLOR").is_some() {
                 colored::control::set_override(false);
@@ -425,6 +449,7 @@ fn main() {
                 exclude: exclude.clone(),
                 includes: include.clone(),
                 max_findings,
+                warn_expiring,
             };
 
             // Run the initial scan.
@@ -662,7 +687,16 @@ fn truncate(findings: &[Finding], max: usize) -> (&[Finding], usize) {
     }
 }
 
+#[cfg(test)]
 fn build_sarif(findings: &[Finding], files_skipped: usize) -> serde_json::Value {
+    build_sarif_with_expired(findings, files_skipped, &[])
+}
+
+fn build_sarif_with_expired(
+    findings: &[Finding],
+    files_skipped: usize,
+    expired_suppressions: &[ExpiredSuppression],
+) -> serde_json::Value {
     // Collect the highest severity observed for each check name so that
     // defaultConfiguration.level reflects the worst-case rule level rather than
     // whichever finding happens to appear first in the slice.
@@ -690,20 +724,37 @@ fn build_sarif(findings: &[Finding], files_skipped: usize) -> serde_json::Value 
             })
         })
         .collect();
+    let fingerprints = finding_fingerprints(findings);
     let results = findings
         .iter()
-        .map(|finding| {
-            serde_json::json!({
+        .zip(fingerprints.iter())
+        .map(|(finding, fingerprint)| {
+            let expired_note = expired_note(finding, expired_suppressions);
+            let message = expired_note
+                .as_deref()
+                .map(|note| format!("{} ({note})", finding.description))
+                .unwrap_or_else(|| finding.description.clone());
+            let mut result = serde_json::json!({
                 "ruleId": finding.check_name,
                 "level": severity_to_sarif_level(finding.severity),
-                "message": { "text": finding.description },
+                "message": { "text": message },
+                "partialFingerprints": {
+                    "soroban-guard/v1": stable_fingerprint(fingerprint)
+                },
                 "locations": [{
                     "physicalLocation": {
                         "artifactLocation": { "uri": finding.file_path },
                         "region": { "startLine": finding.line }
                     }
                 }]
-            })
+            });
+            if let Some(note) = expired_note {
+                result["properties"] = serde_json::json!({
+                    "suppression_expired": true,
+                    "suppression_note": note
+                });
+            }
+            result
         })
         .collect::<Vec<_>>();
 
@@ -1058,12 +1109,36 @@ fn severity_counts(findings: &[Finding]) -> (usize, usize, usize) {
     (high, medium, low)
 }
 
+#[cfg(test)]
 fn json_payload(
     findings: &[Finding],
     files_scanned: usize,
     files_skipped: usize,
 ) -> Result<String, serde_json::Error> {
+    json_payload_with_expired(findings, files_scanned, files_skipped, &[])
+}
+
+fn json_payload_with_expired(
+    findings: &[Finding],
+    files_scanned: usize,
+    files_skipped: usize,
+    expired_suppressions: &[ExpiredSuppression],
+) -> Result<String, serde_json::Error> {
     let (high, medium, low) = severity_counts(findings);
+    let fingerprints = finding_fingerprints(findings);
+    let findings_json = findings
+        .iter()
+        .zip(fingerprints.iter())
+        .map(|(finding, fingerprint)| {
+            let mut value = serde_json::to_value(finding)?;
+            value["fingerprint"] = serde_json::Value::String(stable_fingerprint(fingerprint));
+            if let Some(note) = expired_note(finding, expired_suppressions) {
+                value["suppression_expired"] = serde_json::Value::Bool(true);
+                value["suppression_note"] = serde_json::Value::String(note);
+            }
+            Ok(value)
+        })
+        .collect::<Result<Vec<_>, serde_json::Error>>()?;
 
     let envelope = serde_json::json!({
         "tool": {
@@ -1079,10 +1154,34 @@ fn json_payload(
             "files_scanned": files_scanned,
             "files_skipped": files_skipped
         },
-        "findings": findings
+        "findings": findings_json
     });
 
     serde_json::to_string_pretty(&envelope)
+}
+
+fn finding_fingerprints(
+    findings: &[Finding],
+) -> Vec<soroban_guard_analyzer::fingerprint::FindingFingerprint> {
+    assign_fingerprints(findings.iter().map(|finding| {
+        (
+            finding.check_name.as_str(),
+            finding.file_path.as_str(),
+            finding.function_name.as_str(),
+        )
+    }))
+}
+
+fn expired_note(finding: &Finding, suppressions: &[ExpiredSuppression]) -> Option<String> {
+    suppressions
+        .iter()
+        .find(|expired| {
+            expired.file_path == finding.file_path
+                && expired.line == finding.line
+                && expired.check_name == finding.check_name
+                && expired.function_name == finding.function_name
+        })
+        .map(|expired| expired.note.clone())
 }
 
 fn render_markdown(findings: &[Finding]) -> String {
@@ -1173,6 +1272,7 @@ fn print_pretty(
     files_scanned: usize,
     root_label: String,
     truncated_count: usize,
+    expired_suppressions: &[ExpiredSuppression],
 ) {
     println!();
     println!(
@@ -1205,6 +1305,9 @@ fn print_pretty(
             );
             println!("         {} `{}`", "function:".dimmed(), f.function_name);
             println!("         {}", f.description);
+            if let Some(note) = expired_note(f, expired_suppressions) {
+                println!("         {} {}", "note:".yellow(), note.yellow());
+            }
             if let Some(suggestion) = &f.suggestion {
                 println!("         {} {}", "suggestion:".dimmed(), suggestion);
             }
@@ -1357,6 +1460,57 @@ mod tests {
         assert_eq!(payload["tool"]["name"], "soroban-guard");
         assert_eq!(payload["tool"]["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(payload["schema_version"], 1);
+    }
+
+    #[test]
+    fn json_and_sarif_share_fingerprint_and_expired_suppression_metadata() {
+        let finding = sample_finding("large-loop", Severity::Medium, 10);
+        let expired = vec![ExpiredSuppression {
+            file_path: finding.file_path.clone(),
+            line: finding.line,
+            check_name: finding.check_name.clone(),
+            function_name: finding.function_name.clone(),
+            note: "expired suppression until=2027-06-30 reason=\"bounded in v2\"".into(),
+        }];
+        let json: serde_json::Value = serde_json::from_str(
+            &json_payload_with_expired(&[finding.clone()], 1, 0, &expired).unwrap(),
+        )
+        .unwrap();
+        let sarif = build_sarif_with_expired(&[finding], 0, &expired);
+        let json_fingerprint = &json["findings"][0]["fingerprint"];
+        assert_eq!(
+            json_fingerprint,
+            &sarif["runs"][0]["results"][0]["partialFingerprints"]["soroban-guard/v1"]
+        );
+        assert_eq!(json["findings"][0]["suppression_expired"], true);
+        assert_eq!(json["findings"][0]["suppression_note"], expired[0].note);
+        assert_eq!(
+            sarif["runs"][0]["results"][0]["properties"]["suppression_expired"],
+            true
+        );
+    }
+
+    #[test]
+    fn json_fingerprint_ignores_line_and_description_but_disambiguates_duplicates() {
+        let mut shifted = sample_finding("large-loop", Severity::Medium, 10);
+        shifted.description = "different wording".into();
+        let original = sample_finding("large-loop", Severity::Medium, 2);
+        let first: serde_json::Value =
+            serde_json::from_str(&json_payload(&[original], 1, 0).unwrap()).unwrap();
+        let second: serde_json::Value =
+            serde_json::from_str(&json_payload(&[shifted.clone()], 1, 0).unwrap()).unwrap();
+        assert_eq!(
+            first["findings"][0]["fingerprint"],
+            second["findings"][0]["fingerprint"]
+        );
+
+        let duplicates: serde_json::Value =
+            serde_json::from_str(&json_payload(&[shifted.clone(), shifted], 1, 0).unwrap())
+                .unwrap();
+        assert_ne!(
+            duplicates["findings"][0]["fingerprint"],
+            duplicates["findings"][1]["fingerprint"]
+        );
     }
 
     #[test]
