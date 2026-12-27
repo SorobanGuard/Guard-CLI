@@ -3,3 +3,5 @@
 .DS_Store
 test-contracts/**/target
 test-contracts/**/Cargo.lock
+config.bat
+node_modules
